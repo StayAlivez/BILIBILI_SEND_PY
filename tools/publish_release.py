@@ -6,7 +6,7 @@
 
 用法：
     py -3 tools/publish_release.py --tag v1.0.0 \
-        --asset dist/BILIBILI_SEND_PY_v1.0.0_portable_win64.zip \
+        --asset dist/BiliGo_v3.0.0_win64.zip \
         --notes docs/release-v1.0.0.md --proxy http://127.0.0.1:7897
 
 加 --dry-run 只检查凭据和现有 Release，不做任何修改。
@@ -27,14 +27,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
-DEFAULT_REPO = "StayAlivez/BILIBILI_SEND_PY"
+DEFAULT_REPO = "StayAlivez/BiliGo"
 USER_AGENT = "bilibili-send-release"
 
 
 def read_version() -> str:
     import re
 
-    text = (ROOT / "bili_send" / "__init__.py").read_text(encoding="utf-8")
+    text = (ROOT / "biligo" / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'__version__\s*=\s*"([^"]+)"', text)
     return match.group(1) if match else "0.0.0"
 
@@ -139,7 +139,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="创建 GitHub Release 并上传资产")
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"owner/repo，默认 {DEFAULT_REPO}")
     parser.add_argument("--tag", default=f"v{version}")
-    parser.add_argument("--name", default=f"BILIBILI_SEND_PY v{version}")
+    parser.add_argument("--name", default=f"BiliGo v{version}")
     parser.add_argument("--notes", type=Path, help="Release 说明 Markdown 文件")
     parser.add_argument("--asset", type=Path, required=True, help="要上传的压缩包")
     parser.add_argument("--proxy", help="访问 GitHub 的代理，例如 http://127.0.0.1:7897")

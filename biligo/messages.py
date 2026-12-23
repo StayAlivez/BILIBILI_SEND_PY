@@ -20,8 +20,9 @@ from .config import MODE_UNIFORM, MODE_WEIGHTED
 
 log = logging.getLogger(__name__)
 
-# B 站普通用户单条弹幕的长度上限（字符数）
-MAX_DANMAKU_LENGTH = 20
+# 普通账号 20 字，UL20 及以上账号可发送 30 字；程序按 30 字上限校验并提示风险
+STANDARD_DANMAKU_LENGTH = 20
+MAX_DANMAKU_LENGTH = 30
 
 
 class MessageFileError(Exception):
@@ -82,6 +83,10 @@ def load_messages(path: Path) -> list[MessageItem]:
         data = [data]
     if not isinstance(data, list):
         raise MessageFileError('消息文件应为 JSON 数组，或单个 {"msg": ..., "weight": ...} 对象')
+
+    if not data:
+        # 允许显式保存空消息库（用户删光后的状态）
+        return []
 
     items: list[MessageItem] = []
     for index, entry in enumerate(data, start=1):

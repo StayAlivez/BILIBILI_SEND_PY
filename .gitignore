@@ -23,3 +23,9 @@ config.json
 
 # 本机推送辅助脚本（只在这台机器上用）
 push-to-github.bat
+
+# 内置运行时（由 tools/prepare_runtime.py 生成，不提交）
+runtime/
+.venv/
+.build/
+config.json.v*.bak

@@ -1,15 +1,16 @@
 {
+  "version": 3,
   "save_cookie": true,
-  "timeout_seconds": 5,
-  "history_interval_seconds": 2,
-  "messages_file": "messages/weighted.json",
+  "timeout_seconds": 5.0,
+  "history_interval_seconds": 2.0,
+  "active_task_id": "demo000001",
   "tasks": [
     {
       "id": "demo000001",
       "name": "主直播间",
       "room_id": 22676119,
       "cookie": "",
-      "interval_seconds": 30,
+      "interval_seconds": 30.0,
       "mode": "weighted",
       "source": "pool",
       "messages_file": "messages/weighted.json",
@@ -21,8 +22,10 @@
       "danmaku_mode": 1,
       "avoid_repeat": true,
       "room_title": "",
-      "anchor_name": ""
+      "anchor_name": "",
+      "room_area": "",
+      "room_live_status": 0,
+      "room_online": 0
     }
-  ],
-  "active_task_id": "demo000001"
+  ]
 }

@@ -1,4 +1,4 @@
-"""说书人模式：把小说文本切成不超过 20 字的弹幕，按顺序朗读。
+"""说书人模式：把小说文本切成不超过 30 字（默认 20 字）的弹幕，按顺序朗读。
 
 只做文本处理，发送进度由任务配置里的 ``novel_index`` 保存。
 """
@@ -12,7 +12,8 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-MAX_CHUNK = 20
+MAX_CHUNK = 30
+DEFAULT_CHUNK = 20
 _BREAK_CHARS = "。！？!?；;…，,、：: "
 _ENCODINGS = ("utf-8-sig", "utf-8", "gb18030")
 

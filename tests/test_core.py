@@ -36,7 +36,7 @@ def _case_dir(name: str) -> Path:
 def tearDownModule() -> None:
     shutil.rmtree(TEST_TMP_ROOT, ignore_errors=True)
 
-from bili_send.client import (  # noqa: E402
+from biligo.client import (  # noqa: E402
     BilibiliClient,
     DanmakuConfig,
     DanmakuOption,
@@ -48,7 +48,7 @@ from bili_send.client import (  # noqa: E402
     mask_cookie,
     parse_cookie,
 )
-from bili_send.config import (  # noqa: E402
+from biligo.config import (  # noqa: E402
     SOURCE_NOVEL,
     SOURCE_POOL,
     SOURCE_REPEAT,
@@ -57,16 +57,16 @@ from bili_send.config import (  # noqa: E402
     load_config,
     save_config,
 )
-from bili_send.messages import (  # noqa: E402
+from biligo.messages import (  # noqa: E402
     MessageFileError,
     MessageItem,
     MessagePool,
     load_messages,
     save_messages,
 )
-from bili_send.novel import NovelBook, load_book, split_text  # noqa: E402
-from bili_send.runner import DanmakuRunner  # noqa: E402
-from bili_send.sources import NovelSource, PoolSource, RepeatSource  # noqa: E402
+from biligo.novel import NovelBook, load_book, split_text  # noqa: E402
+from biligo.runner import DanmakuRunner  # noqa: E402
+from biligo.sources import NovelSource, PoolSource, RepeatSource  # noqa: E402
 
 GOOD_COOKIE = "SESSDATA=abc%2C123; bili_jct=deadbeef; DedeUserID=57796390"
 
@@ -234,7 +234,7 @@ class ClientSendTests(unittest.TestCase):
             return FakeResponse({"code": 0, "message": "发送成功"})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku("好听 & 666", 12345, color=16777215, fontsize=30, mode=5)
 
         self.assertTrue(result.ok)
@@ -251,7 +251,7 @@ class ClientSendTests(unittest.TestCase):
             return FakeResponse({"code": -101, "message": "账号未登录"})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku("hi", 1)
         self.assertFalse(result.ok)
         self.assertEqual(result.code, -101)
@@ -264,7 +264,7 @@ class ClientSendTests(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 412, "Precondition Failed", {}, body)
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku("hi", 1)
         self.assertFalse(result.ok)
         self.assertEqual(result.code, -412)
@@ -275,7 +275,7 @@ class ClientSendTests(unittest.TestCase):
             raise urllib.error.URLError("boom")
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku("hi", 1)
         self.assertFalse(result.ok)
         self.assertIn("网络错误", result.message)
@@ -285,7 +285,7 @@ class ClientSendTests(unittest.TestCase):
             return FakeResponse({"code": 0, "data": {"isLogin": True, "uname": "猫雷", "mid": 57796390}})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             status = client.check_login()
         self.assertTrue(status.known)
         self.assertTrue(status.logged_in)
@@ -296,7 +296,7 @@ class ClientSendTests(unittest.TestCase):
             return FakeResponse({"code": -101, "message": "账号未登录", "data": {"isLogin": False}})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             status = client.check_login()
         self.assertTrue(status.known)
         self.assertFalse(status.logged_in)
@@ -307,7 +307,7 @@ class ClientSendTests(unittest.TestCase):
             raise urllib.error.URLError("offline")
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             status = client.check_login()
         self.assertFalse(status.known)
         self.assertIn("网络", status.message)
@@ -507,7 +507,7 @@ class TaskConfigTests(unittest.TestCase):
 
     def test_task_values_are_clamped(self) -> None:
         task = TaskConfig.from_dict({"novel_chunk_size": 99, "interval_seconds": 0, "source": "?"})
-        self.assertEqual(task.novel_chunk_size, 20)
+        self.assertEqual(task.novel_chunk_size, 30)
         self.assertEqual(task.interval_seconds, 1.0)
         self.assertEqual(task.source, SOURCE_POOL)
 
@@ -584,7 +584,7 @@ class ClientPermissionTests(unittest.TestCase):
             return FakeResponse({"code": 0})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             config = client.get_danmaku_config(1)
         self.assertTrue(config.fetched)
         self.assertEqual(config.guard_level, 3)
@@ -627,7 +627,7 @@ class ClientPermissionTests(unittest.TestCase):
             )
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             packages = client.get_emoticons(1)
         self.assertEqual(len(packages), 1)
         self.assertEqual(packages[0].pkg_type, 3)
@@ -646,7 +646,7 @@ class ClientPermissionTests(unittest.TestCase):
             return FakeResponse({"code": 0, "message": "发送成功"})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku(
                 "", 123, emoticon_unique="room_1_2", emoticon_text="妙"
             )
@@ -665,7 +665,7 @@ class ClientPermissionTests(unittest.TestCase):
             return FakeResponse({"code": 0, "message": "发送成功"})
 
         client = BilibiliClient(GOOD_COOKIE)
-        with mock.patch("bili_send.client.urllib.request.urlopen", fake_urlopen):
+        with mock.patch("biligo.client.urllib.request.urlopen", fake_urlopen):
             result = client.send_danmaku(
                 "666", 123, emoticon_unique="emoji_1", emoticon_text="[妙]",
                 emoticon_combinable=True,
