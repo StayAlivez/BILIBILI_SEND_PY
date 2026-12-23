@@ -29,3 +29,6 @@ runtime/
 .venv/
 .build/
 config.json.v*.bak
+
+# 本机工作记录
+.workbuddy/

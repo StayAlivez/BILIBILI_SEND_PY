@@ -5,9 +5,9 @@
 2. `git credential fill`（本机 Git Credential Manager 已登录 GitHub 时可直接取到）。
 
 用法：
-    py -3 tools/publish_release.py --tag v1.0.0 \
+    py -3 tools/publish_release.py --tag v3.0.0 \
         --asset dist/BiliGo_v3.0.0_win64.zip \
-        --notes docs/release-v1.0.0.md --proxy http://127.0.0.1:7897
+        --notes docs/release-v3.0.0.md --proxy http://127.0.0.1:7897
 
 加 --dry-run 只检查凭据和现有 Release，不做任何修改。
 """
@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
-DEFAULT_REPO = "StayAlivez/BiliGo"
+DEFAULT_REPO = "StayAlivez/BILIBILI_SEND_PY"
 USER_AGENT = "bilibili-send-release"
 
 
