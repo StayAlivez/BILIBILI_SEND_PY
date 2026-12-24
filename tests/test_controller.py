@@ -19,13 +19,10 @@ GOOD_COOKIE = "SESSDATA=abc%2C123; bili_jct=deadbeef; DedeUserID=57796390"
 
 
 def _case_dir(name: str) -> Path:
-    path = TEST_TMP / name
-    if path.exists():
-        import shutil
+    import tempfile
 
-        shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    TEST_TMP.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{name}_", dir=TEST_TMP))
 
 
 def _wait(predicate, timeout: float = 3.0) -> bool:
@@ -78,6 +75,10 @@ class ControllerTestBase(unittest.TestCase):
             if self.controller._save_timer is not None:  # noqa: SLF001
                 self.controller._save_timer.cancel()
         finally:
+            try:
+                self.controller.shutdown()
+            except Exception:
+                pass
             import shutil
 
             shutil.rmtree(self.dir, ignore_errors=True)
@@ -284,52 +285,151 @@ class QrLoginTests(unittest.TestCase):
 
 
 class DownloadTests(ControllerTestBase):
+    def _fake_ffmpeg_dir(self) -> Path:
+        folder = self.dir / "fakebin"
+        folder.mkdir(exist_ok=True)
+        (folder / "ffmpeg.exe").write_bytes(b"fake")
+        self.controller.ffmpeg_dir = lambda: str(folder)  # type: ignore[method-assign]
+        return folder
+
+    def _sample_payload(self) -> dict:
+        return {
+            "kind": "video",
+            "video": {
+                "bvid": "BV1test00001",
+                "aid": 1,
+                "cid": 100,
+                "title": "测试视频",
+                "cover": "",
+                "duration": 30,
+                "owner_name": "测试UP",
+            },
+            "pages": [{"index": 1, "cid": 100, "title": "测试视频", "duration": 30}],
+            "season": None,
+        }
+
     def test_download_url_validation(self) -> None:
         with self.assertRaises(ValueError):
             self.controller.start_video_download("")
         with self.assertRaises(ValueError):
-            self.controller.start_video_download("BV1xx411c7mD")
+            self.controller.start_video_download("not a url")
+        client = __import__("biligo.client", fromlist=["BilibiliClient"]).BilibiliClient("")
+        with self.assertRaises(ValueError):
+            client.parse_video_url("https://example.com/video/1")
 
-    def test_download_worker_with_fake_ytdlp(self) -> None:
-        out_file = self.dir / "video.mp4"
+    def test_parse_video_url_variants(self) -> None:
+        from biligo.client import BilibiliClient
 
-        class FakeYDL:
-            def __init__(self, opts):
-                self.opts = opts
+        client = BilibiliClient("")
+        self.assertEqual(client.parse_video_url("BV14kUrzvEGp"), {"kind": "video", "bvid": "BV14kUrzvEGp"})
+        self.assertEqual(client.parse_video_url("av170001"), {"kind": "video", "aid": 170001})
+        self.assertEqual(
+            client.parse_video_url("https://www.bilibili.com/video/BV14kUrzvEGp/?p=2"),
+            {"kind": "video", "bvid": "BV14kUrzvEGp"},
+        )
+        self.assertEqual(
+            client.parse_video_url("https://space.bilibili.com/11164088/lists/65324?type=season"),
+            {"kind": "season", "mid": 11164088, "season_id": 65324},
+        )
+        with mock.patch.object(client, "_resolve_redirect", return_value="https://www.bilibili.com/video/BV1ZfUDzyEtU"):
+            self.assertEqual(client.parse_video_url("https://b23.tv/abc"), {"kind": "video", "bvid": "BV1ZfUDzyEtU"})
 
-            def __enter__(self):
-                return self
+    def test_stream_selection_helpers(self) -> None:
+        from biligo.client import AudioStream, VideoStream
+        from biligo.downloader import choose_audio_stream, choose_video_stream, sanitize_filename, unique_path
 
-            def __exit__(self, *args):
-                return False
+        streams = [
+            VideoStream(32, "u32", [], 500, "avc1", 852, 480),
+            VideoStream(80, "u80-hevc", [], 900, "hev1", 1920, 1080),
+            VideoStream(80, "u80-avc", [], 1000, "avc1", 1920, 1080),
+            VideoStream(64, "u64", [], 700, "avc1", 1280, 720),
+        ]
+        self.assertEqual(choose_video_stream(streams, "best").url, "u80-avc")
+        self.assertEqual(choose_video_stream(streams, "720p").url, "u64")
+        self.assertEqual(choose_video_stream(streams, "480p").url, "u32")
+        audio = choose_audio_stream([AudioStream(30232, "a1", [], 96), AudioStream(30280, "a2", [], 192)])
+        self.assertEqual(audio.url, "a2")
+        self.assertEqual(sanitize_filename('标题: "测试"/视频?'), "标题 测试 视频")
+        existing = self.dir / "a.mp4"
+        existing.write_bytes(b"x")
+        self.assertEqual(unique_path(existing).name, "a (2).mp4")
 
-            def extract_info(self, url, download=True):
-                for hook in self.opts.get("progress_hooks", []):
-                    hook({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100, "speed": 1024, "eta": 3})
-                out_file.write_bytes(b"video")
-                for hook in self.opts.get("progress_hooks", []):
-                    hook({"status": "finished"})
-                return {"title": "测试视频", "id": "BV1test", "requested_downloads": [{"filepath": str(out_file)}]}
+    def test_native_download_video_and_audio_jobs(self) -> None:
+        from biligo.client import PlayStreams, VideoStream, AudioStream
+        from biligo.downloader import DownloadManager
 
-            def prepare_filename(self, info):
-                return str(out_file)
+        self._fake_ffmpeg_dir()
 
-        fake_module = types.ModuleType("yt_dlp")
-        fake_module.YoutubeDL = FakeYDL  # type: ignore[attr-defined]
-        with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
-            download_id = self.controller.start_video_download("https://www.bilibili.com/video/BV1test", "720p", self.dir)
+        class FakeClient:
+            def __init__(self, cookie: str, timeout: float = 5.0) -> None:
+                self.cookie = cookie
+
+            def get_video_streams(self, bvid=None, aid=None, cid=0, qn=127):
+                return PlayStreams(
+                    quality=80,
+                    accept_quality=[80],
+                    videos=[VideoStream(80, "https://video.example/v.m4s", [], 1000, "avc1", 1920, 1080)],
+                    audios=[AudioStream(30280, "https://audio.example/a.m4s", [], 192, "mp4a")],
+                )
+
+        def fake_download(self, urls, dest, job, progress_start, progress_span, expect_total, referer):
+            dest.write_bytes(b"fake-media-" + b"x" * 16)
+            return dest.stat().st_size
+
+        def fake_ffmpeg(self, cmd, timeout):
+            # cmd 最后一个参数是输出路径
+            Path(cmd[-1]).write_bytes(b"merged-output")
+            return 0
+
+        with mock.patch("biligo.downloader.BilibiliClient", FakeClient), \
+             mock.patch.object(DownloadManager, "_download_stream", fake_download), \
+             mock.patch.object(DownloadManager, "_run_ffmpeg", fake_ffmpeg):
+            jobs = self.controller.start_download_from_parse(
+                self._sample_payload(), quality="1080p", out_dir=self.dir / "out"
+            )
+            download_id = jobs[0].id
             self.assertTrue(self.wait_polled(lambda: self.controller.downloads[download_id].status == "done"))
-            for _ in range(20):
-                self.controller.poll_events()
-                if self.controller.downloads[download_id].title == "测试视频":
-                    break
-                time.sleep(0.02)
-        state = self.controller.downloads[download_id]
-        self.assertEqual(state.status, "done")
-        self.assertEqual(state.title, "测试视频")
-        self.assertEqual(state.filename, str(out_file))
-        self.assertEqual(state.progress, 1.0)
+            job = self.controller.downloads[download_id]
+            self.assertEqual(job.title, "测试视频")
+            self.assertTrue(Path(job.filename).exists())
+            self.assertTrue(job.filename.endswith(".mp4"))
+            self.assertIn("BV1test00001", job.filename)
+            self.assertEqual(job.progress, 1.0)
 
+            audio_jobs = self.controller.start_download_from_parse(
+                self._sample_payload(), quality="audio", out_dir=self.dir / "out"
+            )
+            audio_id = audio_jobs[0].id
+            self.assertTrue(self.wait_polled(lambda: self.controller.downloads[audio_id].status == "done"))
+            audio_job = self.controller.downloads[audio_id]
+            self.assertTrue(audio_job.filename.endswith(".mp3"))
+            self.assertTrue(Path(audio_job.filename).exists())
+            self.assertEqual(audio_job.quality, "audio")
+
+    def test_download_parse_and_cancel_api(self) -> None:
+        from biligo.client import VideoInfo, VideoPage, VideoSeason
+        from biligo.downloader import DownloadManager
+
+        info = VideoInfo(
+            bvid="BV1test00002",
+            aid=2,
+            cid=200,
+            title="合集视频",
+            cover="",
+            duration=60,
+            owner_mid=9,
+            owner_name="UP",
+            pages=[VideoPage(1, 200, "P1", 30), VideoPage(2, 201, "P2", 30)],
+            season=VideoSeason(season_id=88, mid=9, title="测试合集", cover="", ep_count=2),
+        )
+        fake = mock.MagicMock()
+        fake.parse_video_url.return_value = {"kind": "video", "bvid": "BV1test00002"}
+        fake.get_video_info.return_value = info
+        with mock.patch.object(DownloadManager, "_client_for", return_value=fake):
+            parsed = self.controller.parse_video("https://www.bilibili.com/video/BV1test00002")
+        self.assertEqual(parsed["video"]["title"], "合集视频")
+        self.assertEqual(len(parsed["pages"]), 2)
+        self.assertEqual(parsed["season"]["season_id"], 88)
 
 class QrLoginFlowTests(unittest.TestCase):
     class Headers:

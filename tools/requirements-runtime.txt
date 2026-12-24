@@ -1,23 +1,5 @@
-# BiliGo 固定运行时依赖（Python 3.15.2 / Windows x64）
-# UI 与播放器
-PySide6-Essentials==6.12.1
-PySide6-Addons==6.12.1
-shiboken6==6.12.1
-# 扫码登录二维码渲染
-qrcode==8.3.1
-# B 站视频下载
-yt-dlp[default]==2026.12.12
-yt-dlp-ejs==0.9.0
-requests==2.34.2
-urllib3==2.8.1
-idna==3.22
-charset-normalizer==3.5.3
-certifi==2026.11.20
-brotli==1.2.1
-mutagen==1.48.1
-pycryptodomex==3.24.2
-websockets==17.4
-# 单文件 EXE 打包
+# BiliGo 4.0.0 固定构建运行时依赖（Python 3.15.2 / Windows x64）
+# 程序本体不使用任何第三方 Python 库，仅用于 PyInstaller 打包。
 pyinstaller==6.22.3
 pyinstaller-hooks-contrib==2026.11
 altgraph==0.17.5
@@ -25,5 +7,5 @@ packaging==26.4
 pefile==2024.8.26
 pywin32-ctypes==0.2.3
 setuptools==84.2.1
-# 提供内置 ffmpeg 可执行文件（仅取其中的 ffmpeg.exe）
+# 仅提取其中的 ffmpeg.exe（录播 / 视频合并 / 音频转码）
 imageio-ffmpeg==0.8.2

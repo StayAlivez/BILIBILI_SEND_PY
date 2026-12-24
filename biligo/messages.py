@@ -138,6 +138,16 @@ def _parse_entry(entry: Any, index: int) -> MessageItem | None:
     return MessageItem(text, weight, emoticon_unique, emoticon_url, emoticon_name, emoticon_combinable)
 
 
+def parse_message_dicts(entries: Iterable[Any]) -> list[MessageItem]:
+    """从界面提交的 dict/str 列表解析消息项（校验失败抛 MessageFileError）。"""
+    items: list[MessageItem] = []
+    for index, entry in enumerate(entries, start=1):
+        item = _parse_entry(entry, index)
+        if item is not None:
+            items.append(item)
+    return items
+
+
 def save_messages(path: Path, items: Iterable[MessageItem]) -> None:
     """把消息列表写回 JSON（统一使用带权重的格式）。"""
     payload = [item.to_dict() for item in items]

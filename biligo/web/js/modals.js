@@ -1,0 +1,839 @@
+// 弹窗模块：Cookie / 扫码登录 / 文件选择 / 表情选择 / 账号编辑 / 命令面板 / 录播回放。
+import {
+  $, $$, api, esc, icon, openModal, closeTopModal, confirmDialog, toast, copyText,
+  fmtClock, fmtDateTime, fmtDuration, fmtBytes, fmtNumber, fmtRelative, hashHue,
+} from './core.js';
+import { renderTimeline } from './charts.js';
+
+// ============================================================================
+// Cookie 弹窗
+// ============================================================================
+export function openCookieModal(app) {
+  const task = app.task();
+  if (!task) return;
+  const st = task.cookie_state || {};
+  const accounts = app.accounts || [];
+  const modal = openModal({
+    title: 'Cookie 与账号',
+    subtitle: `当前任务「${task.name}」· 房间 ${task.room_id}`,
+    size: 'lg',
+    body: `
+      <div class="stack">
+        <div class="row wrap">
+          <span class="badge ${st.state === 'valid' ? 'green' : st.state === 'expired' || st.state === 'malformed' ? 'red' : 'amber'}">${esc(st.label || '未验证')}</span>
+          <span class="field-hint">${esc(st.detail || st.message || '未填写 Cookie')}</span>
+          ${st.checked_text ? `<span class="field-hint">· 验证于 ${esc(st.checked_text)}</span>` : ''}
+        </div>
+        <div class="field">
+          <label class="field-label">${icon('edit')} Cookie 字符串</label>
+          <textarea class="textarea mono" id="cookieText" placeholder="SESSDATA=...; bili_jct=...; DedeUserID=...">${esc(task.cookie || '')}</textarea>
+          <div class="row between">
+            <span class="field-hint">请勿分享 Cookie；建议优先使用扫码登录，自动获取并验证。</span>
+            <button class="btn ghost sm" id="cookieShowMask" type="button">隐藏 / 显示</button>
+          </div>
+        </div>
+        <div class="row wrap">
+          <button class="btn primary" id="cookieSaveBtn">${icon('check')} 保存并验证</button>
+          <button class="btn ghost" id="cookieVerifyBtn">${icon('live')} 仅验证</button>
+          <button class="btn cyan" id="cookieQrBtn">${icon('command')} 扫码登录</button>
+          <button class="btn ghost" id="cookieClearAccountBtn" ${task.account_id ? '' : 'style="display:none"'}>${icon('x')} 解除账号绑定</button>
+        </div>
+        <div class="divider"></div>
+        <div class="field">
+          <label class="field-label">${icon('users')} 从账号库选择</label>
+          <div class="row">
+            <select class="select" id="cookieAccountSelect">
+              <option value="">— 选择已保存的账号 —</option>
+              ${accounts.map((acc) => `<option value="${acc.id}" ${task.account_id === acc.id ? 'selected' : ''}>${esc(acc.display_name)}${acc.uid ? ` · UID ${acc.uid}` : ''}（${esc(acc.cookie_state?.label || '')}）</option>`).join('')}
+            </select>
+            <button class="btn ghost" id="cookieBindBtn">${icon('check')} 绑定</button>
+          </div>
+          <span class="field-hint">绑定后该任务的 Cookie 会跟随账号库更新；在「账号设置」里可以管理或扫码新增账号。</span>
+        </div>
+      </div>`,
+  });
+  const textarea = modal.el.querySelector('#cookieText');
+  modal.el.querySelector('#cookieShowMask').addEventListener('click', () => {
+    textarea.style.webkitTextSecurity = textarea.style.webkitTextSecurity === 'disc' ? '' : 'disc';
+  });
+  modal.el.querySelector('#cookieSaveBtn').addEventListener('click', async () => {
+    try {
+      await api(`/api/tasks/${task.id}/cookie`, { method: 'POST', body: { cookie: textarea.value } });
+      toast('Cookie 已保存，正在验证登录状态', 'success');
+      modal.close();
+      await app.refresh(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  modal.el.querySelector('#cookieVerifyBtn').addEventListener('click', async () => {
+    try {
+      await api(`/api/tasks/${task.id}/cookie/verify`, { method: 'POST' });
+      toast('已发起 Cookie 验证', 'info');
+      modal.close();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  modal.el.querySelector('#cookieQrBtn').addEventListener('click', () => {
+    modal.close();
+    openQrModal(app, { taskId: task.id, name: task.name });
+  });
+  modal.el.querySelector('#cookieBindBtn').addEventListener('click', async () => {
+    const accountId = modal.el.querySelector('#cookieAccountSelect').value;
+    try {
+      await api(`/api/tasks/${task.id}/cookie`, { method: 'POST', body: { account_id: accountId } });
+      toast(accountId ? '已绑定账号，Cookie 已同步' : '未选择账号', accountId ? 'success' : 'warning');
+      modal.close();
+      await app.refresh(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  modal.el.querySelector('#cookieClearAccountBtn').addEventListener('click', async () => {
+    try {
+      await api(`/api/tasks/${task.id}/cookie`, { method: 'POST', body: { account_id: '' } });
+      toast('已解除账号绑定（Cookie 保留）', 'info');
+      modal.close();
+      await app.refresh(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+// ============================================================================
+// 扫码登录弹窗
+// ============================================================================
+export function openQrModal(app, options = {}) {
+  const { taskId = '', accountId = '', name = '' } = options;
+  const targetLabel = taskId ? `登录后自动绑定到任务「${app.task(taskId)?.name || taskId}」` : accountId ? '登录后更新所选账号的 Cookie' : '登录后自动保存到账号库';
+  const modal = openModal({
+    title: '扫码登录',
+    subtitle: targetLabel,
+    size: 'sm',
+    body: `
+      <div class="qr-layout">
+        <div class="qr-box" id="qrBox"><div class="field-hint">正在生成二维码…</div></div>
+        <div class="qr-status" id="qrStatus"><span class="field-hint">正在连接 B 站登录服务…</span></div>
+        <div class="field-hint">打开「哔哩哔哩」手机客户端，使用扫一扫扫描二维码并确认登录。二维码过期会自动提示刷新。</div>
+        <button class="btn ghost sm" id="qrRefreshBtn" style="display:none">${icon('refresh')} 刷新二维码</button>
+      </div>`,
+  });
+  const qrBox = modal.el.querySelector('#qrBox');
+  const statusEl = modal.el.querySelector('#qrStatus');
+  const refreshBtn = modal.el.querySelector('#qrRefreshBtn');
+  let key = '';
+  let timer = null;
+  let stopped = false;
+
+  const setStatus = (text, kind = '') => {
+    statusEl.className = `qr-status ${kind}`;
+    statusEl.innerHTML = `${kind === 'loading' ? '<span class="spinner"></span>' : ''}<span>${esc(text)}</span>`;
+  };
+
+  const stop = () => {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+
+  const renderQr = (url) => {
+    qrBox.innerHTML = '';
+    if (typeof window.QRCode === 'function') {
+      new window.QRCode(qrBox, {
+        text: url,
+        width: 218,
+        height: 218,
+        colorDark: '#0b0e17',
+        colorLight: '#ffffff',
+        correctLevel: window.QRCode.CorrectLevel.M,
+      });
+    } else {
+      qrBox.innerHTML = `<div class="field-hint">二维码组件未加载</div>`;
+    }
+  };
+
+  const poll = async () => {
+    if (stopped || !key) return;
+    try {
+      const res = await api('/api/qr/poll', {
+        method: 'POST',
+        body: { key, task_id: taskId, account_id: accountId, name },
+      });
+      const state = res.state;
+      if (state === 'waiting') {
+        setStatus('等待扫码… 请使用哔哩哔哩 App 扫描二维码', 'loading');
+      } else if (state === 'scanned') {
+        setStatus('已扫码，请在手机上点击确认登录', 'loading');
+      } else if (state === 'expired') {
+        stop();
+        setStatus('二维码已过期，请刷新后重试', 'error');
+        refreshBtn.style.display = '';
+      } else if (state === 'success') {
+        stop();
+        setStatus('登录成功，Cookie 已写入并开始验证', 'success');
+        toast('扫码登录成功，Cookie 已同步', 'success');
+        setTimeout(async () => {
+          modal.close();
+          await app.refresh(true);
+        }, 750);
+      } else {
+        stop();
+        setStatus(res.message || '扫码登录失败', 'error');
+        refreshBtn.style.display = '';
+      }
+    } catch (err) {
+      stop();
+      setStatus(err.message || '轮询登录状态失败', 'error');
+      refreshBtn.style.display = '';
+    }
+  };
+
+  const start = async () => {
+    stop();
+    stopped = false;
+    refreshBtn.style.display = 'none';
+    qrBox.innerHTML = `<div class="field-hint">正在生成二维码…</div>`;
+    setStatus('正在生成登录二维码…', 'loading');
+    try {
+      const res = await api('/api/qr/generate', { method: 'POST' });
+      key = res.key;
+      renderQr(res.url);
+      setStatus('等待扫码… 请使用哔哩哔哩 App 扫描二维码', 'loading');
+      timer = setInterval(poll, 1800);
+    } catch (err) {
+      setStatus(err.message || '获取二维码失败', 'error');
+      refreshBtn.style.display = '';
+    }
+  };
+
+  refreshBtn.addEventListener('click', start);
+  modal.wrap.addEventListener('transitionend', () => {}, { once: true });
+  modal.el.addEventListener('remove', stop);
+  const observer = new MutationObserver(() => {
+    if (!document.body.contains(modal.el)) {
+      stop();
+      observer.disconnect();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  start();
+}
+
+// ============================================================================
+// 文件选择器
+// ============================================================================
+export function openFilePicker(app, options = {}) {
+  const { kind = 'novel', title = '选择小说文件' } = options;
+  return new Promise((resolve) => {
+    let settled = false;
+    let currentPath = '';
+    let parentPath = null;
+    let chosen = '';
+    let modal = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      modal?.close();
+    };
+    modal = openModal({
+      title,
+      subtitle: kind === 'novel' ? '仅显示 .txt / .md 文本文件' : '选择 JSON 文件',
+      size: 'md',
+      className: 'fs-modal',
+      body: `
+        <div class="fs-roots" id="fsRoots"></div>
+        <div class="fs-path" id="fsPath">正在读取…</div>
+        <div class="fs-list" id="fsList"></div>
+        <div class="fs-foot">
+          <button class="btn ghost sm" id="fsUp">${icon('chevron-left')} 上一级</button>
+          <button class="btn ghost sm" id="fsHome">${icon('home')} 根目录</button>
+          <span class="spacer"></span>
+          <span class="field-hint" id="fsChosen" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+          <button class="btn primary sm" id="fsPick" disabled>${icon('check')} 选择该文件</button>
+        </div>`,
+      onClose: () => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      },
+    });
+    const el = modal.el;
+    const rootsEl = el.querySelector('#fsRoots');
+    const pathEl = el.querySelector('#fsPath');
+    const listEl = el.querySelector('#fsList');
+    const chosenEl = el.querySelector('#fsChosen');
+    const pickBtn = el.querySelector('#fsPick');
+    const upBtn = el.querySelector('#fsUp');
+
+    const setChosen = (value) => {
+      chosen = value || '';
+      chosenEl.textContent = chosen ? chosen.split(/[\\/]/).pop() : '';
+      chosenEl.title = chosen;
+      pickBtn.disabled = !chosen;
+      $$('.fs-item', listEl).forEach((item) => {
+        item.style.background = item.dataset.path === chosen ? 'rgba(251,114,153,.18)' : '';
+      });
+    };
+
+    const load = async (path = '') => {
+      try {
+        const res = await api(`/api/fs/list?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}`);
+        currentPath = res.path || '';
+        parentPath = res.parent || null;
+        pathEl.textContent = currentPath || '选择磁盘或快捷目录';
+        upBtn.disabled = !currentPath;
+        if ((res.roots || []).length) {
+          rootsEl.innerHTML = res.roots.map((root) => `<button class="fs-root-chip" data-root="${esc(root.path)}">${esc(root.name)}</button>`).join('');
+        } else if (!rootsEl.childElementCount) {
+          rootsEl.innerHTML = '<button class="fs-root-chip" data-root="__roots__">磁盘 / 快捷目录</button>';
+        }
+        const rows = [];
+        for (const dir of res.dirs || []) {
+          rows.push(`<button class="fs-item" data-dir="${esc(dir.path)}">${icon('folder')}<span>${esc(dir.name)}</span></button>`);
+        }
+        for (const file of res.files || []) {
+          rows.push(`<button class="fs-item file" data-file="${esc(file.path)}">${icon('library')}<span>${esc(file.name)}</span><span class="size">${fmtBytes(file.size)}</span></button>`);
+        }
+        listEl.innerHTML = rows.join('') || '<div class="empty-mini">此目录没有可选文件</div>';
+        setChosen('');
+      } catch (err) {
+        listEl.innerHTML = `<div class="empty-mini">${esc(err.message)}</div>`;
+        toast(err.message, 'error');
+      }
+    };
+
+    rootsEl.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-root]');
+      if (btn) load(btn.dataset.root === '__roots__' ? '' : btn.dataset.root);
+    });
+    listEl.addEventListener('click', (event) => {
+      const dir = event.target.closest('[data-dir]');
+      if (dir) {
+        load(dir.dataset.dir);
+        return;
+      }
+      const file = event.target.closest('[data-file]');
+      if (file) setChosen(file.dataset.file);
+    });
+    listEl.addEventListener('dblclick', (event) => {
+      const file = event.target.closest('[data-file]');
+      if (file) finish(file.dataset.file);
+    });
+    upBtn.addEventListener('click', () => {
+      if (parentPath) load(parentPath);
+    });
+    el.querySelector('#fsHome').addEventListener('click', () => load(''));
+    pickBtn.addEventListener('click', () => {
+      if (chosen) finish(chosen);
+    });
+    load('');
+  });
+}
+
+// ============================================================================
+// 账号编辑弹窗
+// ============================================================================
+export function openAccountModal(app, accountId = null) {
+  const account = accountId ? (app.accounts || []).find((a) => a.id === accountId) : null;
+  const modal = openModal({
+    title: account ? `编辑账号 · ${account.display_name}` : '新增账号',
+    subtitle: 'Cookie 仅保存在本机 config.json',
+    size: 'md',
+    body: `
+      <div class="stack">
+        <div class="field">
+          <label class="field-label">账号备注名</label>
+          <input class="input" id="accName" maxlength="30" placeholder="例如：主号 / 小号" value="${esc(account?.name || '')}" />
+        </div>
+        <div class="field">
+          <label class="field-label">Cookie</label>
+          <textarea class="textarea mono" id="accCookie" placeholder="SESSDATA=...; bili_jct=...; DedeUserID=...">${esc(account?.cookie || '')}</textarea>
+          <span class="field-hint">也可以先保存，再通过顶部「扫码登录」自动更新 Cookie。</span>
+        </div>
+        <div class="modal-actions">
+          <button class="btn ghost" data-acc-cancel>取消</button>
+          <button class="btn primary" data-acc-save>${icon('check')} ${account ? '保存' : '创建账号'}</button>
+        </div>
+      </div>`,
+  });
+  const close = () => modal.close();
+  modal.el.querySelector('[data-acc-cancel]').addEventListener('click', close);
+  modal.el.querySelector('[data-acc-save]').addEventListener('click', async () => {
+    const name = modal.el.querySelector('#accName').value.trim();
+    const cookie = modal.el.querySelector('#accCookie').value.trim();
+    if (!cookie) {
+      toast('请填写 Cookie，或使用扫码登录', 'warning');
+      return;
+    }
+    try {
+      if (account) {
+        await api(`/api/accounts/${account.id}`, { method: 'PATCH', body: { name, cookie } });
+        toast('账号已更新', 'success');
+      } else {
+        await api('/api/accounts', { method: 'POST', body: { name, cookie } });
+        toast('账号已添加，正在验证登录态', 'success');
+      }
+      close();
+      await app.refresh(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+// ============================================================================
+// 单条速发：表情选择
+// ============================================================================
+export function openEmojiPicker(app) {
+  const task = app.task();
+  if (!task) return;
+  const modal = openModal({
+    title: '选择直播间表情',
+    subtitle: '点击表情即可附加到单条速发输入框',
+    size: 'lg',
+    body: `<div id="emoPickBody">${emptyBlock('smile', '正在读取表情库…', '')}</div>`,
+  });
+  const bodyEl = modal.el.querySelector('#emoPickBody');
+  const render = async () => {
+    try {
+      const res = await api(`/api/tasks/${task.id}/emoticons`);
+      const packages = res.packages || [];
+      if (!packages.length) {
+        bodyEl.innerHTML = `<div class="empty-state"><div class="empty-ic">${icon('smile')}</div><div class="empty-title">还没有拉取表情</div><div class="empty-sub">${esc(res.status || '点击下方按钮拉取当前直播间专属表情')}</div><button class="btn primary" id="emoPickFetch">${icon('refresh')} 拉取表情</button></div>`;
+        bodyEl.querySelector('#emoPickFetch')?.addEventListener('click', async () => {
+          try {
+            await api(`/api/tasks/${task.id}/emoticons/fetch`, { method: 'POST', body: { force: false } });
+            toast('正在拉取表情，请稍候…', 'info');
+            const timer = setInterval(async () => {
+              try {
+                const check = await api(`/api/tasks/${task.id}/emoticons`);
+                if ((check.packages || []).length || !check.loading) {
+                  clearInterval(timer);
+                  render();
+                }
+              } catch {
+                clearInterval(timer);
+              }
+            }, 1200);
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+        return;
+      }
+      const flat = [];
+      packages.forEach((pkg) => {
+        (pkg.emoticons || []).forEach((emo) => flat.push({ ...emo, pkg: pkg.name }));
+      });
+      bodyEl.innerHTML = `<div class="emo-layout">
+        <div class="card tight"><div class="field-label" style="padding:2px 4px 8px">表情包（${packages.length}）</div>
+          <div class="emo-pkgs">${packages.map((p, idx) => `<button class="emo-pkg-btn ${idx === 0 ? 'active' : ''}" data-pick-pkg="${p.pkg_id}"><span class="emo-pkg-name">${esc(p.name || `表情包 ${p.pkg_id}`)}</span><span class="emo-pkg-count">${p.emoticons.length}</span></button>`).join('')}</div>
+        </div>
+        <div class="card"><div class="emo-grid" id="emoPickGrid"></div></div>
+      </div>`;
+      const gridEl = bodyEl.querySelector('#emoPickGrid');
+      let currentPkg = packages[0].pkg_id;
+      const drawPkg = () => {
+        const items = flat.filter((emo) => emo.pkg === (packages.find((p) => p.pkg_id === currentPkg)?.name || ''));
+        gridEl.innerHTML = items.map((emo) => `<div class="emo-card ${emo.perm ? '' : 'locked'}">
+          ${emo.has_image ? `<img class="emo-img" src="${esc(emo.image_url)}" loading="lazy" alt=""/>` : `<div class="emo-fallback">${esc(emo.emoji || '😶')}</div>`}
+          <div class="emo-name">${esc(emo.name || emo.unique)}</div>
+          <div class="emo-hover">${emo.perm ? `<button class="btn primary" data-pick-emo="${esc(emo.unique)}">${icon('check')} 选择</button>` : `<div class="lock-text">${esc(emo.unlock_text || '未解锁')}</div>`}</div>
+        </div>`).join('');
+      };
+      drawPkg();
+      bodyEl.addEventListener('click', (event) => {
+        const pkgBtn = event.target.closest('[data-pick-pkg]');
+        if (pkgBtn) {
+          currentPkg = Number(pkgBtn.dataset.pickPkg);
+          $$('[data-pick-pkg]', bodyEl).forEach((b) => b.classList.toggle('active', Number(b.dataset.pickPkg) === currentPkg));
+          drawPkg();
+          return;
+        }
+        const emoBtn = event.target.closest('[data-pick-emo]');
+        if (emoBtn) {
+          const emo = flat.find((e) => e.unique === emoBtn.dataset.pickEmo);
+          if (!emo) return;
+          app.singleEmote = {
+            unique: emo.unique,
+            name: emo.name,
+            emoji: emo.emoji,
+            url: emo.url,
+            image_url: emo.image_url,
+            perm: emo.perm,
+            combinable: emo.combinable,
+          };
+          if (!emo.combinable) app.singleText = '';
+          modal.close();
+          app.renderPage();
+        }
+      });
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="empty-mini">${esc(err.message)}</div>`;
+    }
+  };
+  render();
+}
+
+function emptyBlock(ic, title, sub) {
+  return `<div class="empty-state"><div class="empty-ic">${icon(ic)}</div><div class="empty-title">${esc(title)}</div><div class="empty-sub">${esc(sub)}</div></div>`;
+}
+
+// ============================================================================
+// 命令面板
+// ============================================================================
+export function openCommandPalette(app) {
+  const root = $('#paletteRoot');
+  if (root.childElementCount) return;
+  const pages = app.pagesMeta || [];
+  const actions = [
+    { group: '动作', icon: 'play', label: '启动 / 停止当前任务', sub: '发送控制', run: () => app.toggleRun() },
+    { group: '动作', icon: 'live', label: '检测当前直播间与权限', sub: '刷新房间 / 登录态 / 权限', run: () => app.detect() },
+    { group: '动作', icon: 'record', label: '开始 / 停止当前直播录制', sub: '录播', run: () => app.toggleRecord() },
+    { group: '动作', icon: 'user', label: '打开 Cookie 与账号', sub: '粘贴或切换账号', run: () => openCookieModal(app) },
+    { group: '动作', icon: 'command', label: '扫码登录当前任务', sub: 'B 站 App 扫码', run: () => openQrModal(app, { taskId: app.task().id, name: app.task().name }) },
+    { group: '动作', icon: 'monitor', label: '打开迷你控制窗', sub: '轻量窗口', run: () => app.openMini() },
+    { group: '动作', icon: 'refresh', label: '刷新全部状态', sub: '重新读取配置与运行态', run: () => app.refresh(true) },
+    { group: '动作', icon: 'copy', label: '复制 OBS 叠加层地址', sub: '当前任务', run: () => app.copyOverlay() },
+    ...app.tasks.map((task) => ({
+      group: '任务',
+      icon: task.runtime?.running ? 'send' : 'home',
+      label: `切换到任务：${task.name}`,
+      sub: `房间 ${task.room_id}`,
+      run: () => app.selectTask(task.id),
+    })),
+    ...pages.map((page) => ({
+      group: '页面',
+      icon: page.icon,
+      label: `前往：${page.label}`,
+      sub: page.group,
+      run: () => app.go(page.id),
+    })),
+  ];
+  let filtered = actions.slice();
+  let activeIndex = 0;
+  const el = document.createElement('div');
+  el.className = 'palette-backdrop';
+  el.innerHTML = `
+    <div class="palette" role="dialog">
+      <div class="palette-input-wrap">${icon('search')}<input class="palette-input" placeholder="搜索页面、任务或动作…" autocomplete="off" spellcheck="false"/></div>
+      <div class="palette-list" id="paletteList"></div>
+    </div>`;
+  root.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  const input = el.querySelector('.palette-input');
+  const listEl = el.querySelector('#paletteList');
+  const close = () => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 160);
+    document.removeEventListener('keydown', onKey, true);
+  };
+  const execute = (item) => {
+    if (!item) return;
+    close();
+    try { item.run(); } catch (err) { toast(err.message || String(err), 'error'); }
+  };
+  const draw = () => {
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="palette-empty">没有匹配的命令</div>`;
+      return;
+    }
+    listEl.innerHTML = filtered.map((item, index) => `<button class="palette-item ${index === activeIndex ? 'active' : ''}" data-palette-index="${index}">
+      ${icon(item.icon)}<span>${esc(item.label)}</span><span class="p-sub">${esc(item.sub || item.group)}</span>
+    </button>`).join('');
+    listEl.querySelector('.palette-item.active')?.scrollIntoView({ block: 'nearest' });
+  };
+  const update = () => {
+    const query = input.value.trim().toLowerCase();
+    filtered = !query ? actions.slice() : actions.filter((item) => `${item.label} ${item.sub || ''} ${item.group}`.toLowerCase().includes(query));
+    activeIndex = 0;
+    draw();
+  };
+  const onKey = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (filtered.length) {
+        activeIndex = (activeIndex + 1) % filtered.length;
+        draw();
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (filtered.length) {
+        activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
+        draw();
+      }
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      execute(filtered[activeIndex]);
+    }
+  };
+  input.addEventListener('input', update);
+  input.addEventListener('keydown', onKey);
+  el.addEventListener('mousedown', (event) => {
+    if (event.target === el) close();
+  });
+  listEl.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-palette-index]');
+    if (btn) execute(filtered[Number(btn.dataset.paletteIndex)]);
+  });
+  document.addEventListener('keydown', onKey, true);
+  draw();
+  setTimeout(() => input.focus(), 30);
+  return close;
+}
+
+// ============================================================================
+// 录播回放
+// ============================================================================
+export function openReplayModal(app, recId) {
+  let modal = null;
+  let rec = null;
+  let currentSeg = 0;
+  let timelineCanvas = null;
+  let video = null;
+  let layer = null;
+  let duration = 0;
+  let startedAt = 0;
+  let buckets = [];
+  let bucketSeconds = 15;
+  let scrollTimer = null;
+  let lastOffset = 0;
+  let syncDanmaku = true;
+  let rafPending = false;
+
+  const design = () => {
+    const segs = rec.files || [];
+    const total = Math.max(1, rec.duration || (rec.ended_at - rec.started_at) || 1);
+    bucketSeconds = total <= 300 ? 10 : total <= 1800 ? 30 : total <= 7200 ? 60 : 180;
+    const count = Math.max(1, Math.ceil(total / bucketSeconds));
+    buckets = Array.from({ length: count }, (_, i) => ({ t: startedAt + i * bucketSeconds, count: 0 }));
+    for (const dm of rec.danmaku || []) {
+      const idx = Math.max(0, Math.min(count - 1, Math.floor((dm.offset || 0) / bucketSeconds)));
+      buckets[idx].count += 1;
+    }
+    return segs;
+  };
+
+  const offsetToSeg = (offset) => {
+    const segs = rec.files || [];
+    let idx = 0;
+    for (let i = 0; i < segs.length; i += 1) {
+      const start = Number(segs[i].start_offset) || 0;
+      const nextStart = i + 1 < segs.length ? Number(segs[i + 1].start_offset) || start : Infinity;
+      if (offset >= start && offset < (Number.isFinite(nextStart) ? nextStart : Infinity)) {
+        idx = i;
+        break;
+      }
+    }
+    return idx;
+  };
+
+  const drawTimeline = () => {
+    if (!timelineCanvas) return;
+    const cur = currentOffset();
+    renderTimeline(timelineCanvas, {
+      buckets,
+      start: startedAt,
+      duration: Math.max(1, rec.ended_at ? rec.ended_at - startedAt : duration),
+      highlights: rec.highlights || [],
+      playhead: cur,
+      onSeek: (sec) => seekToOffset(sec),
+    });
+  };
+
+  const currentOffset = () => {
+    const segs = rec.files || [];
+    const seg = segs[currentSeg];
+    if (!seg) return 0;
+    return (Number(seg.start_offset) || 0) + (video?.currentTime || 0);
+  };
+
+  const spawnReplayDanmaku = (text) => {
+    if (!syncDanmaku || !layer) return;
+    if (layer.childElementCount > 24) layer.firstElementChild?.remove();
+    const span = document.createElement('span');
+    span.className = 'fly-danmaku';
+    span.textContent = text;
+    const colors = ['#ffffff', '#ffd1e0', '#8fe8ff', '#ffe08a', '#c9b8ff'];
+    span.style.top = `${6 + Math.random() * 72}%`;
+    span.style.color = colors[Math.floor(Math.random() * colors.length)];
+    span.style.fontSize = `${15 + Math.round(Math.random() * 4)}px`;
+    span.style.animationDuration = `${7 + Math.random() * 3}s`;
+    span.addEventListener('animationend', () => span.remove());
+    layer.appendChild(span);
+  };
+
+  const resetDanmakuPointer = (offset) => {
+    lastOffset = offset;
+    if (layer) layer.innerHTML = '';
+  };
+
+  const updateSideDanmaku = (offset) => {
+    const rows = $$('.replay-dm-row', modal.el);
+    let best = null;
+    let bestDiff = Infinity;
+    for (const row of rows) {
+      const d = Math.abs(Number(row.dataset.offset) - offset);
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = row;
+      }
+    }
+    rows.forEach((row) => row.classList.toggle('cur', row === best && bestDiff < 12));
+    best?.scrollIntoView({ block: 'nearest' });
+  };
+
+  const onTimeUpdate = () => {
+    if (!video || !rec) return;
+    const cur = currentOffset();
+    if (syncDanmaku) {
+      if (cur < lastOffset - 0.6 || cur > lastOffset + 8) {
+        resetDanmakuPointer(cur);
+      } else {
+        const fresh = (rec.danmaku || []).filter((d) => d.offset > lastOffset && d.offset <= cur).slice(0, 18);
+        fresh.forEach((d) => spawnReplayDanmaku(`${d.nickname ? `${d.nickname}: ` : ''}${d.text}`));
+        lastOffset = cur;
+      }
+    }
+    updateSideDanmaku(cur);
+    if (!rafPending) {
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        drawTimeline();
+      });
+    }
+  };
+
+  const updateSegChips = () => {
+    $$('.seg-chip', modal.el).forEach((chip, idx) => chip.classList.toggle('active', idx === currentSeg));
+  };
+
+  let loadToken = 0;
+  const loadSegment = (index, offsetInSeg = 0, autoPlay = true) => {
+    const segs = rec.files || [];
+    if (!segs[index]) return;
+    currentSeg = index;
+    updateSegChips();
+    loadToken += 1;
+    const token = loadToken;
+    const segStart = Number(segs[index].start_offset) || 0;
+    resetDanmakuPointer(segStart + offsetInSeg);
+    video.src = segs[index].url;
+    video.load();
+    video.onloadedmetadata = () => {
+      if (token !== loadToken) return;
+      try {
+        video.currentTime = Math.max(0, Math.min(offsetInSeg, Math.max(0, (video.duration || 0) - 0.1)));
+      } catch {}
+      if (autoPlay) video.play().catch(() => {});
+      drawTimeline();
+    };
+  };
+
+  const seekToOffset = (offset) => {
+    const segs = rec.files || [];
+    if (!segs.length) return;
+    const clamped = Math.max(0, Math.min(offset, Math.max(1, (rec.ended_at || startedAt + duration) - startedAt)));
+    const idx = offsetToSeg(clamped);
+    const segStart = Number(segs[idx].start_offset) || 0;
+    loadSegment(idx, clamped - segStart, true);
+  };
+
+  const modalPromise = api(`/api/records/${encodeURIComponent(recId)}`).then((res) => {
+    rec = res.record;
+    if (!rec) throw new Error('录制不存在');
+    const segs = rec.files || [];
+    if (!segs.length) throw new Error('这条录制没有可回放的分段文件');
+    duration = Math.max(1, rec.duration || (rec.ended_at - rec.started_at));
+    startedAt = Number(rec.started_at) || 0;
+    design();
+    const dmCount = (rec.danmaku || []).length;
+    modal = openModal({
+      title: `回放 · ${rec.title || '直播录制'}`,
+      subtitle: `${rec.anchor || '未知主播'} · ${fmtDateTime(rec.started_at)} · ${fmtBytes(rec.total_bytes)}`,
+      size: 'xl',
+      className: 'replay-modal',
+      body: `
+        <div class="replay-grid">
+          <div>
+            <div class="replay-player-wrap">
+              <video id="replayVideo" controls playsinline preload="metadata"></video>
+              <div class="replay-danmaku-layer" id="replayDanmakuLayer"></div>
+            </div>
+            <div class="replay-toolbar">
+              <div class="replay-seg-chips">${segs.map((seg, idx) => `<button class="seg-chip" data-replay-seg="${idx}">P${idx + 1} · ${fmtDuration(seg.start_offset || 0)}</button>`).join('')}</div>
+              <span class="spacer"></span>
+              <label class="switch"><input type="checkbox" id="replaySync" checked/><span class="switch-track"></span><span class="switch-label">弹幕同步</span></label>
+            </div>
+            <div class="replay-timeline-wrap"><canvas id="replayTimeline"></canvas></div>
+          </div>
+          <div class="replay-side">
+            <div class="replay-info">
+              <div class="replay-info-title">${esc(rec.title || '直播录制')}</div>
+              <div class="replay-info-meta">
+                <div>时长 ${fmtDuration(duration)} · ${segs.length} 个分段 · ${fmtBytes(rec.total_bytes)}</div>
+                <div>清晰度 ${esc(rec.quality || '原画')} · 弹幕 ${dmCount} 条</div>
+                <div>${rec.auto ? '自动录播' : '手动录制'} · 目录 ${esc(rec.dir || '')}</div>
+              </div>
+            </div>
+            <div class="replay-info" style="flex:1;min-height:0">
+              <div class="row between" style="margin-bottom:6px"><span class="replay-info-title">高能时刻</span><span class="badge amber">${(rec.highlights || []).length}</span></div>
+              <div class="replay-highlights">
+                ${(rec.highlights || []).map((hl) => `<button class="replay-hl" data-replay-offset="${Math.max(0, hl.start - startedAt)}">${icon('zap')}<span class="replay-hl-time">${fmtDuration(hl.start - startedAt)}</span><span class="highlights-sample">${esc((hl.samples || [])[0] || '')}</span><span class="replay-hl-count">${hl.count}</span></button>`).join('') || '<div class="empty-mini">暂无高能标记</div>'}
+              </div>
+            </div>
+            <div class="replay-info" style="flex:1.4;min-height:0;display:flex;flex-direction:column">
+              <div class="row between" style="margin-bottom:6px"><span class="replay-info-title">同步弹幕</span><span class="field-hint">点击跳转</span></div>
+              <div class="replay-danmaku-list" id="replayDmList">
+                ${(rec.danmaku || []).slice(0, 600).map((dm) => `<div class="replay-dm-row" data-offset="${dm.offset}"><span class="replay-dm-time">${fmtDuration(dm.offset)}</span><span><b>${esc(dm.nickname || '匿名')}</b>：${esc(dm.text)}</span></div>`).join('') || '<div class="empty-mini">录制期间没有采集到弹幕</div>'}
+              </div>
+            </div>
+          </div>
+        </div>`,
+      onClose: () => {
+        if (video) {
+          try { video.pause(); video.removeAttribute('src'); video.load(); } catch {}
+        }
+      },
+    });
+    timelineCanvas = modal.el.querySelector('#replayTimeline');
+    video = modal.el.querySelector('#replayVideo');
+    layer = modal.el.querySelector('#replayDanmakuLayer');
+    video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('ended', () => {
+      if (currentSeg + 1 < (rec.files || []).length) loadSegment(currentSeg + 1, 0, true);
+    });
+    modal.el.addEventListener('click', (event) => {
+      const segBtn = event.target.closest('[data-replay-seg]');
+      if (segBtn) {
+        loadSegment(Number(segBtn.dataset.replaySeg), 0, true);
+        return;
+      }
+      const hlBtn = event.target.closest('[data-replay-offset]');
+      if (hlBtn) {
+        seekToOffset(Number(hlBtn.dataset.replayOffset));
+        return;
+      }
+      const dmRow = event.target.closest('.replay-dm-row');
+      if (dmRow) seekToOffset(Number(dmRow.dataset.offset));
+    });
+    modal.el.querySelector('#replaySync').addEventListener('change', (event) => {
+      syncDanmaku = event.target.checked;
+      if (!syncDanmaku && layer) layer.innerHTML = '';
+    });
+    loadSegment(0, 0, false);
+    drawTimeline();
+  }).catch((err) => {
+    toast(err.message || '打开回放失败', 'error');
+  });
+  return modalPromise;
+}

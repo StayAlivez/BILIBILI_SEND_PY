@@ -1,7 +1,9 @@
 """BiliGo 入口。
 
-    runtime\\python.exe main.py          打开图形界面
-    runtime\\python.exe main.py --cli    不开界面，命令行后台发送，Ctrl+C 停止
+    runtime\\python.exe main.py              启动本地服务并打开桌面应用窗口
+    runtime\\python.exe main.py --web-only   只开本地 Web 服务（终端打印地址）
+    runtime\\python.exe main.py --port 17310 指定端口
+    runtime\\python.exe main.py --cli        命令行后台发送当前任务，Ctrl+C 停止
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import os
 import queue
 import sys
 import time
+import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -20,25 +23,24 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from biligo.config import APP_DIR, ensure_runtime_dirs  # noqa: E402
-from biligo.logbus import LOG_QUEUE, QueueLogHandler  # noqa: E402
 
 log = logging.getLogger("biligo")
 
 
-def setup_logging(gui: bool) -> None:
-    """文件日志始终开启；界面模式再挂一个投递到 GUI 的 handler。"""
+def setup_logging(console: bool = False) -> None:
+    """文件日志始终开启；Web 模式的界面日志由本地服务挂载 SSE handler。"""
     ensure_runtime_dirs()
     root = logging.getLogger()
     if getattr(root, "_biligo_configured", False):
         return
-    root.setLevel(logging.DEBUG)
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
 
     log_dir = APP_DIR / "logs"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         file_handler = RotatingFileHandler(
-            log_dir / "biligo.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+            log_dir / "biligo.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
         )
         file_handler.setLevel(logging.INFO)
         file_handler.setFormatter(formatter)
@@ -46,118 +48,12 @@ def setup_logging(gui: bool) -> None:
     except OSError:
         pass
 
-    if gui:
-        ui_handler = QueueLogHandler(LOG_QUEUE)
-        ui_handler.setLevel(logging.INFO)
-        ui_handler.setFormatter(logging.Formatter("%(message)s"))
-        root.addHandler(ui_handler)
-    elif sys.stdout is not None:
-        console = logging.StreamHandler(sys.stdout)
-        console.setLevel(logging.INFO)
-        console.setFormatter(formatter)
-        root.addHandler(console)
+    if console and sys.stdout is not None:
+        stream = logging.StreamHandler(sys.stdout)
+        stream.setLevel(logging.INFO)
+        stream.setFormatter(formatter)
+        root.addHandler(stream)
     root._biligo_configured = True  # type: ignore[attr-defined]
-
-
-def run_gui() -> int:
-    try:
-        from PySide6.QtCore import QTimer
-        from PySide6.QtGui import QIcon
-        from PySide6.QtWidgets import QApplication
-    except ImportError as exc:
-        print("无法加载 PySide6 图形界面：", exc)
-        print("请确认使用项目内置的 runtime/ 运行，或重新安装 BiliGo。")
-        return 1
-    try:
-        from biligo.ui import theme
-        from biligo.ui.app import MainWindow
-    except ImportError as exc:
-        print("无法加载界面模块：", exc)
-        return 1
-
-    app = QApplication([sys.argv[0]])
-    app.setApplicationName("BiliGo")
-    app.setApplicationDisplayName("BiliGo")
-    app.setOrganizationName("BiliGo")
-    app.setStyle("Fusion")
-    app.setFont(theme.make_font(10))
-    app.setWindowIcon(QIcon(theme.app_logo(64)))
-    app.setStyleSheet(theme.QSS)
-    window = MainWindow()
-    window.show()
-
-    if os.environ.get("BILI_SEND_SMOKE") == "1":
-        shot = os.environ.get("BILI_SEND_SMOKE_SHOT", "")
-        try:
-            page_index = int(os.environ.get("BILI_SEND_SMOKE_PAGE", "0") or 0)
-        except ValueError:
-            page_index = 0
-        if 0 <= page_index < len(window.pages):
-            window._switch_page(page_index)  # noqa: SLF001
-        if os.environ.get("BILI_SEND_SMOKE_LIVE") == "1":
-            QTimer.singleShot(700, window.live_page.play_stream)
-        smoke_download_id = ""
-        smoke_download_url = os.environ.get("BILI_SEND_SMOKE_DOWNLOAD_URL", "")
-        if smoke_download_url:
-            def start_smoke_download() -> None:
-                nonlocal smoke_download_id
-                try:
-                    window._switch_page(5)  # noqa: SLF001
-                    smoke_download_id = window.controller.start_video_download(
-                        smoke_download_url,
-                        os.environ.get("BILI_SEND_SMOKE_DOWNLOAD_QUALITY", "audio"),
-                        os.environ.get("BILI_SEND_SMOKE_DOWNLOAD_DIR", "") or None,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("烟测下载启动失败：%s", exc)
-
-            QTimer.singleShot(700, start_smoke_download)
-        try:
-            delay_ms = int(os.environ.get("BILI_SEND_SMOKE_DELAY", "1600"))
-        except ValueError:
-            delay_ms = 1600
-
-        def finish() -> None:
-            if shot:
-                try:
-                    window.grab().save(shot)
-                except Exception:  # noqa: BLE001
-                    pass
-            result_path = os.environ.get("BILI_SEND_SMOKE_RESULT", "")
-            if result_path:
-                try:
-                    import json
-
-                    lp = window.live_page
-                    payload = {
-                        "page": window.stack.currentIndex(),
-                        "live_playing": bool(lp._playing),
-                        "player_state": str(lp.player.playbackState()),
-                        "media_status": str(lp.player.mediaStatus()),
-                        "has_video": bool(lp.player.hasVideo()),
-                        "error": lp.player.errorString(),
-                        "executable": sys.executable,
-                        "frozen": bool(getattr(sys, "frozen", False)),
-                    }
-                    if smoke_download_id:
-                        download = window.controller.downloads.get(smoke_download_id)
-                        if download is not None:
-                            payload["download"] = {
-                                "status": download.status,
-                                "progress": download.progress,
-                                "title": download.title,
-                                "filename": download.filename,
-                                "error": download.error,
-                            }
-                    Path(result_path).write_text(
-                        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            app.quit()
-
-        QTimer.singleShot(delay_ms, finish)
-    return app.exec()
 
 
 def run_cli() -> int:
@@ -171,7 +67,7 @@ def run_cli() -> int:
     cfg = load_config()
     task = cfg.active_task
     if not task.cookie:
-        print("config.json 里还没有 Cookie：请先打开图形界面填写，或使用扫码登录。")
+        print("config.json 里还没有 Cookie：请先打开界面填写，或使用扫码登录。")
         return 2
 
     try:
@@ -218,6 +114,79 @@ def run_cli() -> int:
     return 1 if runner.last_error else 0
 
 
+def run_web(args: argparse.Namespace) -> int:
+    from biligo import __version__
+    from biligo.controller import AppController
+    from biligo.launcher import close_process_tree, launch_window
+    from biligo.server import AppServer
+
+    controller = AppController()
+    controller.start_services()
+    window_procs: list = []
+    web_only = bool(args.web_only) or os.environ.get("BILIGO_NO_BROWSER") == "1"
+
+    def open_mini() -> bool:
+        if not server_ref.get("server"):
+            return False
+        proc = launch_window(f"{server_ref['server'].url}/?mini=1", mini=True)
+        if proc is not None:
+            window_procs.append(proc)
+            return True
+        return False
+
+    server_ref: dict = {}
+    auto_exit = not web_only
+    server = AppServer(
+        controller,
+        preferred_port=args.port or 17310,
+        port=args.port if args.explicit_port else None,
+        auto_exit=auto_exit,
+        open_mini=open_mini,
+    )
+    server_ref["server"] = server
+    try:
+        port = server.start()
+    except Exception as exc:  # noqa: BLE001
+        log.error("启动本地服务失败：%s", exc)
+        try:
+            controller.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"启动本地服务失败：{exc}")
+        return 1
+
+    url = server.url
+    log.info("BiliGo %s 已启动：%s（Python %s）", __version__, url, sys.version.split()[0])
+    print(f"BiliGo {__version__} 已启动：{url}", flush=True)
+
+    main_proc = None
+    if not web_only:
+        main_proc = launch_window(url, mini=False)
+        if main_proc is not None:
+            window_procs.append(main_proc)
+        else:
+            log.warning("未找到可用的 Edge / Chromium，已回退到默认浏览器")
+            try:
+                webbrowser.open(url)
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        server.wait()
+    except KeyboardInterrupt:
+        log.info("收到中断信号，正在退出…")
+    finally:
+        log.info("正在关闭 BiliGo…")
+        server.close()
+        for proc in window_procs:
+            close_process_tree(proc)
+        try:
+            controller.shutdown()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭核心服务异常")
+    return 0
+
+
 def _ensure_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if stream is None:
@@ -229,10 +198,13 @@ def _ensure_utf8_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="BiliGo · B 站直播弹幕与视频下载工作台")
+    parser = argparse.ArgumentParser(description="BiliGo · B 站直播助手 / 录播工作台")
     parser.add_argument("--cli", action="store_true", help="不打开界面，直接在命令行运行当前任务")
+    parser.add_argument("--web-only", action="store_true", help="只启动本地 Web 服务，不打开桌面窗口")
+    parser.add_argument("--port", type=int, default=None, help="指定本地服务端口（默认 17310 起自动选择）")
     parser.add_argument("--version", action="store_true", help="显示版本号")
     args = parser.parse_args(argv)
+    args.explicit_port = args.port is not None
 
     from biligo import __version__
 
@@ -240,11 +212,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.version:
         print(f"BiliGo {__version__}")
         return 0
-    setup_logging(gui=not args.cli)
-    log.info("BiliGo %s 启动，模式：%s", __version__, "命令行" if args.cli else "图形界面")
     if args.cli:
+        setup_logging(console=True)
+        log.info("BiliGo %s 启动，模式：命令行", __version__)
         return run_cli()
-    return run_gui()
+    console = args.web_only or os.environ.get("BILIGO_LOG_CONSOLE") == "1"
+    setup_logging(console=console)
+    return run_web(args)
 
 
 if __name__ == "__main__":

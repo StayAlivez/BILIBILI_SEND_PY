@@ -1,17 +1,16 @@
-"""用内置 Python 运行时 + PyInstaller 打包免安装 BiliGo（onedir + zip）。
+"""用内置 Python 运行时 + PyInstaller 打包免安装 BiliGo 4（onedir + zip）。
 
 用法：
     runtime\\python.exe tools/build_exe.py
 
 输出：
-    dist/BiliGo/BiliGo.exe                 免安装目录，双击即用（内置 Python / PySide6 / ffmpeg / yt-dlp）
-    dist/BiliGo_v3.0.0_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
+    dist/BiliGo/BiliGo.exe                 免安装目录，双击即用（内置 Python / ffmpeg，零第三方运行库）
+    dist/BiliGo_v4.0.0_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shutil
 import subprocess
@@ -51,14 +50,18 @@ def main() -> int:
     icon = ROOT / "assets" / "biligo.ico"
     if not icon.exists():
         raise SystemExit("缺少 assets/biligo.ico")
+    web_dir = ROOT / "biligo" / "web"
+    if not (web_dir / "index.html").exists():
+        raise SystemExit("缺少前端资源 biligo/web/index.html")
 
+    version = read_version()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     BUILD = ROOT / ".build" / f"pyinstaller-{stamp}"
     BUILD.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
-    # 已存在的同名输出先挪走，避免 Windows 文件锁导致 PyInstaller 清理失败
     app_dir = DIST / args.name
-    archive = DIST / f"{args.name}_v{read_version()}_win64.zip"
+    archive = DIST / f"{args.name}_v{version}_win64.zip"
+    # 已存在的同名输出先挪走，避免 Windows 文件锁导致 PyInstaller 清理失败
     if app_dir.exists() or archive.exists():
         stash = ROOT / ".build" / "old_output" / stamp
         stash.mkdir(parents=True, exist_ok=True)
@@ -69,7 +72,6 @@ def main() -> int:
                 except OSError as exc:
                     raise SystemExit(f"无法移动旧构建产物 {item}：{exc}")
 
-    version = read_version()
     cmd = [
         str(python), "-m", "PyInstaller",
         "--noconfirm",
@@ -81,32 +83,25 @@ def main() -> int:
         "--distpath", str(DIST),
         "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD),
+        # 内置默认消息库与全新 Web 前端
         "--add-data", f"{ROOT / 'messages'};messages",
+        "--add-data", f"{web_dir};biligo/web",
+        # 内置 ffmpeg（录播、DASH 合并、MP3 转码）
         "--add-binary", f"{ffmpeg};.",
-        "--collect-all", "yt_dlp",
-        "--collect-all", "yt_dlp_ejs",
-        "--hidden-import", "qrcode",
-        "--hidden-import", "PySide6.QtMultimedia",
-        "--hidden-import", "PySide6.QtMultimediaWidgets",
-        # 明显用不到的大型 Qt 模块，减小体积
-        "--exclude-module", "PySide6.QtWebEngineCore",
-        "--exclude-module", "PySide6.QtWebEngineWidgets",
-        "--exclude-module", "PySide6.QtWebEngineQuick",
-        "--exclude-module", "PySide6.Qt3DCore",
-        "--exclude-module", "PySide6.Qt3DRender",
-        "--exclude-module", "PySide6.QtCharts",
-        "--exclude-module", "PySide6.QtDataVisualization",
-        "--exclude-module", "PySide6.QtGraphs",
-        "--exclude-module", "PySide6.QtQuick",
-        "--exclude-module", "PySide6.QtQml",
-        "--exclude-module", "PySide6.QtBluetooth",
-        "--exclude-module", "PySide6.QtNfc",
-        "--exclude-module", "PySide6.QtLocation",
-        "--exclude-module", "PySide6.QtPositioning",
-        "--exclude-module", "PySide6.QtSql",
-        "--exclude-module", "PySide6.QtTest",
-        "--exclude-module", "PySide6.QtPdf",
-        "--exclude-module", "PySide6.QtPdfWidgets",
+        # 明确排除用不到的大模块，保持最小体积
+        "--exclude-module", "tkinter",
+        "--exclude-module", "_tkinter",
+        "--exclude-module", "PySide6",
+        "--exclude-module", "shiboken6",
+        "--exclude-module", "yt_dlp",
+        "--exclude-module", "qrcode",
+        "--exclude-module", "numpy",
+        "--exclude-module", "PIL",
+        "--exclude-module", "matplotlib",
+        "--exclude-module", "unittest",
+        "--exclude-module", "pydoc",
+        "--exclude-module", "doctest",
+        "--exclude-module", "test",
         str(ROOT / "main.py"),
     ]
     print(f"构建 BiliGo v{version}（{sys.version.split()[0]} / runtime {python}）")
@@ -114,7 +109,6 @@ def main() -> int:
     result = subprocess.run(cmd, cwd=ROOT)
     if result.returncode != 0:
         raise SystemExit(f"PyInstaller 构建失败（exit {result.returncode}）")
-    app_dir = DIST / args.name
     exe = app_dir / f"{args.name}.exe"
     if not exe.exists():
         raise SystemExit(f"构建结束但没有找到 {exe}")
@@ -123,10 +117,14 @@ def main() -> int:
         f"BiliGo v{version}（Windows x64 免安装版）\n"
         "========================================\n\n"
         "1. 把整个 BiliGo 文件夹解压到任意位置（路径可以有空格和中文）。\n"
-        "2. 双击 BiliGo.exe 直接使用，已内置 Python 3.15.2 / PySide6 / ffmpeg / yt-dlp。\n"
-        "3. 配置 config.json、日志 logs/、下载 downloads/ 会生成在 BiliGo.exe 同目录。\n"
-        "4. 不要删除 _internal 文件夹；不要单独移动 BiliGo.exe。\n\n"
-        "注意：本工具仅供个人学习使用，Cookie 会明文保存在本机 config.json。\n",
+        "2. 双击 BiliGo.exe 直接使用；已内置 Python 3.15.2 与 ffmpeg，无需安装 Python 或任何依赖。\n"
+        "3. 界面由系统自带 Microsoft Edge 以应用窗口渲染（Win10/11 均自带 Edge）；若精简系统缺少 Edge，会自动改用默认浏览器打开。\n"
+        "4. 配置 config.json、日志 logs/、下载 downloads/、录播 recordings/、数据 data/ 都生成在 BiliGo.exe 同目录。\n"
+        "5. 不要删除 _internal 文件夹；不要单独移动 BiliGo.exe。\n\n"
+        "提示：\n"
+        "- 扫码登录可自动写入 Cookie；Cookie 明文保存在本机 config.json，请勿分享。\n"
+        "- 录播与下载使用内置 ffmpeg；OBS 叠加层地址在「账号设置」页复制。\n"
+        "- 本工具仅供个人学习使用。\n",
         encoding="utf-8-sig",
     )
     if archive.exists():

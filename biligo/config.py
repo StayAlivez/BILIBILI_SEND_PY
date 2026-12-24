@@ -21,7 +21,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 APP_NAME = "BiliGo"
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 
 # 项目根目录：源码运行是仓库根目录；冻结成 exe 后是 exe 所在目录（便携数据）
 if getattr(sys, "frozen", False):
@@ -35,6 +35,9 @@ CONFIG_PATH = Path(os.environ.get("BILIGO_CONFIG") or (APP_DIR / "config.json"))
 CACHE_DIR = APP_DIR / "cache"
 EXPORT_DIR = APP_DIR / "exports"
 DOWNLOAD_DIR = APP_DIR / "downloads"
+DATA_DIR = APP_DIR / "data"
+RECORDINGS_DIR = APP_DIR / "recordings"
+DB_PATH = DATA_DIR / "biligo.db"
 DEFAULT_MESSAGES_FILE = "messages/weighted.json"
 
 MODE_WEIGHTED = "weighted"
@@ -58,6 +61,16 @@ MAX_COLOR = 0xFFFFFF
 MIN_NOVEL_CHUNK = 5
 MAX_NOVEL_CHUNK = 30
 DEFAULT_NOVEL_CHUNK = 20
+
+# 录播清晰度（B 站直播 qn）
+RECORD_QNS = (10000, 400, 250, 150, 80)
+RECORD_QN_LABELS = {10000: "原画", 400: "蓝光", 250: "超清", 150: "高清", 80: "流畅"}
+MIN_SEGMENT_MINUTES = 5
+MAX_SEGMENT_MINUTES = 720
+DEFAULT_SEGMENT_MINUTES = 30
+MIN_MONITOR_INTERVAL = 10.0
+MAX_MONITOR_INTERVAL = 600.0
+DEFAULT_MONITOR_INTERVAL = 20.0
 DEFAULT_ROOM_ID = 22676119
 DEFAULT_COLOR = 5566168
 DEFAULT_FONT_SIZE = 25
@@ -107,7 +120,7 @@ def cleanup_stale_runtime_dirs() -> None:
 def ensure_runtime_dirs() -> None:
     """创建运行所需目录，并在首次运行时从打包资源补齐默认消息库。"""
     cleanup_stale_runtime_dirs()
-    for folder in (APP_DIR / "messages", CACHE_DIR, EXPORT_DIR, DOWNLOAD_DIR, APP_DIR / "logs"):
+    for folder in (APP_DIR / "messages", CACHE_DIR, EXPORT_DIR, DOWNLOAD_DIR, DATA_DIR, RECORDINGS_DIR, APP_DIR / "logs"):
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as exc:  # pragma: no cover - 极端只读目录
@@ -153,6 +166,11 @@ class TaskConfig:
     room_area: str = ""
     room_live_status: int = 0
     room_online: int = 0
+    # v4：账号库绑定、开播监控与自动录播
+    account_id: str = ""
+    monitor: bool = False
+    auto_record: bool = False
+    record_qn: int = 10000
 
     @property
     def display_name(self) -> str:
@@ -261,10 +279,46 @@ def _normalize_task(task: TaskConfig) -> None:
     task.danmaku_mode = task.danmaku_mode if task.danmaku_mode in (1, 4, 5) else 1
     task.room_live_status = int(task.room_live_status or 0)
     task.room_online = max(0, int(task.room_online or 0))
+    task.record_qn = task.record_qn if task.record_qn in RECORD_QNS else 10000
+    task.account_id = str(task.account_id or "").strip()
+    if task.auto_record:
+        task.monitor = True
+
+
+@dataclass
+class AccountConfig:
+    """保存的 B 站账号 Cookie（可在多个任务间复用）。"""
+
+    id: str = ""
+    name: str = ""
+    cookie: str = ""
+    uname: str = ""
+    uid: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.uname or (f"UID {self.uid}" if self.uid else "未命名账号")
+
+    def copy(self) -> "AccountConfig":
+        return AccountConfig(self.id, self.name, self.cookie, self.uname, self.uid)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "cookie": self.cookie, "uname": self.uname, "uid": self.uid}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AccountConfig":
+        data = data if isinstance(data, dict) else {}
+        return cls(
+            id=str(data.get("id") or new_task_id()),
+            name=str(data.get("name") or ""),
+            cookie=str(data.get("cookie") or ""),
+            uname=str(data.get("uname") or ""),
+            uid=str(data.get("uid") or ""),
+        )
 
 
 class AppConfig:
-    """全局设置 + 任务列表（任务字段通过属性镜像到当前任务，兼容旧调用）。"""
+    """全局设置 + 任务列表 + 账号库（任务字段通过属性镜像到当前任务，兼容旧调用）。"""
 
     def __init__(
         self,
@@ -273,6 +327,10 @@ class AppConfig:
         history_interval_seconds: float = 2.0,
         tasks: list[TaskConfig] | None = None,
         active_task_id: str = "",
+        accounts: list[AccountConfig] | None = None,
+        monitor_interval_seconds: float = DEFAULT_MONITOR_INTERVAL,
+        record_segment_minutes: int = DEFAULT_SEGMENT_MINUTES,
+        recordings_dir: str = "recordings",
         **legacy: Any,
     ) -> None:
         self.save_cookie = bool(save_cookie)
@@ -280,6 +338,14 @@ class AppConfig:
         self.history_interval_seconds = float(
             _clamp(history_interval_seconds, MIN_HISTORY_INTERVAL, MAX_HISTORY_INTERVAL)
         )
+        self.monitor_interval_seconds = float(
+            _clamp(monitor_interval_seconds, MIN_MONITOR_INTERVAL, MAX_MONITOR_INTERVAL)
+        )
+        self.record_segment_minutes = int(
+            _clamp(record_segment_minutes, MIN_SEGMENT_MINUTES, MAX_SEGMENT_MINUTES)
+        )
+        self.recordings_dir = (recordings_dir or "recordings").strip() or "recordings"
+        self.accounts: list[AccountConfig] = [acc.copy() for acc in (accounts or [])]
         self.tasks: list[TaskConfig] = [task.copy() for task in (tasks or [])]
         self.active_task_id = active_task_id
         if not self.tasks:
@@ -311,6 +377,16 @@ class AppConfig:
             if task.id == task_id:
                 return task
         return None
+
+    def account_by_id(self, account_id: str) -> AccountConfig | None:
+        for account in self.accounts:
+            if account.id == account_id:
+                return account
+        return None
+
+    @property
+    def recordings_path(self) -> Path:
+        return resolve_path(self.recordings_dir)
 
     def add_task(self, task: TaskConfig | None = None) -> TaskConfig:
         task = task or TaskConfig(name=f"直播间 {self.active_task.room_id}")
@@ -367,11 +443,13 @@ class AppConfig:
         return AppConfig.from_dict(self._full_dict())
 
     def storage_copy(self) -> "AppConfig":
-        """写盘用副本：关闭「保存 Cookie」时清空所有任务的 Cookie。"""
+        """写盘用副本：关闭「保存 Cookie」时清空所有任务与账号库的 Cookie。"""
         cfg = self.copy()
         if not cfg.save_cookie:
             for task in cfg.tasks:
                 task.cookie = ""
+            for account in cfg.accounts:
+                account.cookie = ""
         return cfg
 
     def _full_dict(self) -> dict[str, Any]:
@@ -380,7 +458,11 @@ class AppConfig:
             "save_cookie": self.save_cookie,
             "timeout_seconds": self.timeout_seconds,
             "history_interval_seconds": self.history_interval_seconds,
+            "monitor_interval_seconds": self.monitor_interval_seconds,
+            "record_segment_minutes": self.record_segment_minutes,
+            "recordings_dir": self.recordings_dir,
             "active_task_id": self.active_task_id,
+            "accounts": [account.to_dict() for account in self.accounts],
             "tasks": [task.to_dict() for task in self.tasks],
         }
 
@@ -390,6 +472,8 @@ class AppConfig:
         if not self.save_cookie:
             for task in data["tasks"]:
                 task["cookie"] = ""
+            for account in data["accounts"]:
+                account["cookie"] = ""
         return data
 
     @classmethod
@@ -422,6 +506,28 @@ class AppConfig:
             # v1 / v2 单任务旧配置：顶层字段迁移成一个任务
             tasks = [TaskConfig.from_legacy(data, "主直播间")]
 
+        try:
+            monitor_interval = float(data.get("monitor_interval_seconds", DEFAULT_MONITOR_INTERVAL))
+        except (TypeError, ValueError):
+            monitor_interval = DEFAULT_MONITOR_INTERVAL
+        try:
+            segment_minutes = int(data.get("record_segment_minutes", DEFAULT_SEGMENT_MINUTES))
+        except (TypeError, ValueError):
+            segment_minutes = DEFAULT_SEGMENT_MINUTES
+        recordings_dir = str(data.get("recordings_dir") or "recordings")
+        accounts: list[AccountConfig] = []
+        seen_accounts: set[str] = set()
+        raw_accounts = data.get("accounts")
+        if isinstance(raw_accounts, list):
+            for item in raw_accounts:
+                if not isinstance(item, dict):
+                    continue
+                account = AccountConfig.from_dict(item)
+                if account.id in seen_accounts:
+                    account.id = new_task_id()
+                seen_accounts.add(account.id)
+                accounts.append(account)
+
         active = str(data.get("active_task_id") or "")
         return cls(
             save_cookie=save_cookie,
@@ -429,17 +535,21 @@ class AppConfig:
             history_interval_seconds=history_interval,
             tasks=tasks,
             active_task_id=active,
+            accounts=accounts,
+            monitor_interval_seconds=monitor_interval,
+            record_segment_minutes=segment_minutes,
+            recordings_dir=recordings_dir,
         )
 
 
 _TASK_INT_FIELDS = {
     "room_id", "color", "fontsize", "danmaku_mode", "novel_index", "novel_chunk_size",
-    "room_live_status", "room_online",
+    "room_live_status", "room_online", "record_qn",
 }
 _TASK_FLOAT_FIELDS = {"interval_seconds"}
-_TASK_BOOL_FIELDS = {"avoid_repeat"}
+_TASK_BOOL_FIELDS = {"avoid_repeat", "monitor", "auto_record"}
 _TASK_STR_FIELDS = {
-    "id", "name", "cookie", "mode", "source", "messages_file",
+    "id", "name", "cookie", "mode", "source", "messages_file", "account_id",
     "novel_path", "room_title", "anchor_name", "room_area",
 }
 

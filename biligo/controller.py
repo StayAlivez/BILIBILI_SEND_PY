@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import shutil
@@ -15,7 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,17 +56,23 @@ from .config import (
     MAX_FONT_SIZE,
     MAX_HISTORY_INTERVAL,
     MAX_INTERVAL_SECONDS,
+    MAX_MONITOR_INTERVAL,
     MAX_NOVEL_CHUNK,
+    MAX_SEGMENT_MINUTES,
     MIN_FONT_SIZE,
     MIN_HISTORY_INTERVAL,
     MIN_INTERVAL_SECONDS,
+    MIN_MONITOR_INTERVAL,
     MIN_NOVEL_CHUNK,
+    MIN_SEGMENT_MINUTES,
     MODES,
+    RECORD_QNS,
     RESOURCE_DIR,
     SOURCES,
     SOURCE_NOVEL,
     SOURCE_POOL,
     SOURCE_REPEAT,
+    AccountConfig,
     AppConfig,
     TaskConfig,
     ensure_runtime_dirs,
@@ -75,8 +82,13 @@ from .config import (
     save_config,
     store_path,
 )
+from .db import Database
+from .downloader import DownloadManager
 from .emoticons import EmoticonCache
+from .live_ws import LiveDanmakuStream, LiveWsError
 from .logbus import success
+from .recorder import RecorderManager
+from . import workshop as workshop_mod
 from .messages import MAX_DANMAKU_LENGTH, MessageFileError, MessageItem, MessagePool, load_messages, save_messages
 from .novel import NovelBook, NovelError, load_book
 from .runner import DanmakuRunner
@@ -136,22 +148,6 @@ class EmoticonState:
     loaded: bool = False
 
 
-@dataclass
-class DownloadState:
-    id: str
-    url: str
-    quality: str
-    out_dir: str
-    status: str = "queued"
-    progress: float = 0.0
-    speed: str = ""
-    eta: str = ""
-    title: str = ""
-    filename: str = ""
-    error: str = ""
-    created_at: float = field(default_factory=time.time)
-
-
 class DownloadCancelled(Exception):
     pass
 
@@ -175,10 +171,13 @@ class AppController:
         config_path: Path | None = None,
         notify: Callable[[str, dict[str, Any]], None] | None = None,
         save_delay: float = 0.35,
+        db_path: Path | None = None,
     ) -> None:
         ensure_runtime_dirs()
         self.config_path = Path(config_path) if config_path else CONFIG_PATH
         self.cfg: AppConfig = config if config is not None else load_config(self.config_path)
+        db_target = Path(db_path) if db_path else (self.config_path.parent / "data" / "biligo.db")
+        self.db = Database(db_target)
         self._notify = notify or (lambda _event, _payload: None)
         self._lock = threading.RLock()
         self._events: "queue.Queue[dict[str, Any]]" = queue.Queue()
@@ -215,9 +214,15 @@ class AppController:
         self._history_thread: threading.Thread | None = None
         self._history_keys: set[tuple[str, str, str]] = set()
 
-        # 视频下载
-        self.downloads: dict[str, DownloadState] = {}
-        self._download_cancel: dict[str, threading.Event] = {}
+        # 账号库验证状态 + 最近发送（叠加层/工作台）
+        self.account_states: dict[str, CookieState] = {
+            account.id: local_cookie_state(account.cookie) for account in self.cfg.accounts
+        }
+        self.recent_sends: deque[dict[str, Any]] = deque(maxlen=40)
+
+        self.downloader = DownloadManager(self)
+        self.downloads = self.downloader.jobs
+        self.recorder = RecorderManager(self)
 
         for task in self.cfg.tasks:
             self.cookie_states[task.id] = local_cookie_state(task.cookie)
@@ -330,6 +335,18 @@ class AppController:
             return mode, ""
         if key == "avoid_repeat":
             return bool(value), ""
+        if key == "monitor":
+            return bool(value), ""
+        if key == "auto_record":
+            return bool(value), ""
+        if key == "record_qn":
+            try:
+                qn = int(value)
+            except (TypeError, ValueError):
+                return None, "录播清晰度无效"
+            if qn not in RECORD_QNS:
+                return None, "不支持的录播清晰度"
+            return qn, ""
         if key in ("room_title", "anchor_name", "room_area"):
             return str(value), ""
         if key == "room_live_status":
@@ -353,6 +370,12 @@ class AppController:
                 continue
             setattr(task, key, value)
             applied.append(key)
+            if key == "auto_record" and value and not task.monitor:
+                task.monitor = True
+                applied.append("monitor")
+            elif key == "monitor" and not value and task.auto_record:
+                task.auto_record = False
+                applied.append("auto_record")
             if key == "room_id" and value != old_room:
                 task.room_title = ""
                 task.anchor_name = ""
@@ -385,6 +408,7 @@ class AppController:
             return
         cookie = (raw or "").strip()
         task.cookie = cookie
+        task.account_id = ""
         self._cookie_jobs[task_id] += 1  # 取消旧验证结果
         state = local_cookie_state(cookie)
         self.cookie_states[task_id] = state
@@ -456,11 +480,317 @@ class AppController:
                 task.cookie = ""
                 self._cookie_jobs[task.id] += 1
                 self.cookie_states[task.id] = local_cookie_state("")
+            for account in self.cfg.accounts:
+                account.cookie = ""
+                self._cookie_jobs[f"acct:{account.id}"] += 1
+                self.account_states[account.id] = local_cookie_state("")
             self.notify("tasks_changed")
+            self.notify("accounts_changed")
             for task in self.cfg.tasks:
                 self.notify("cookie_changed", task_id=task.id)
         self.schedule_save()
         self.save_now()
+
+    # ------------------------------------------------------------------ 账号库
+    def accounts(self) -> list[AccountConfig]:
+        return list(self.cfg.accounts)
+
+    def account(self, account_id: str) -> AccountConfig | None:
+        return self.cfg.account_by_id(account_id)
+
+    def account_state(self, account_id: str) -> CookieState:
+        return self.account_states.get(account_id, CookieState())
+
+    def add_account(self, name: str, raw: str, verify: bool = True) -> AccountConfig:
+        cookie = (raw or "").strip()
+        account = AccountConfig(
+            id=new_task_id(), name=(name or "").strip() or "新账号", cookie=cookie
+        )
+        self.cfg.accounts.append(account)
+        self.account_states[account.id] = local_cookie_state(cookie)
+        self.notify("accounts_changed")
+        self.schedule_save()
+        if verify and self.account_states[account.id].state not in (STATE_EMPTY, STATE_MALFORMED):
+            self.verify_account_async(account.id, force=True)
+        return account
+
+    def update_account(self, account_id: str, patch: dict[str, Any], verify: bool = True) -> tuple[bool, str]:
+        account = self.cfg.account_by_id(account_id)
+        if account is None:
+            return False, "账号不存在"
+        if "name" in patch:
+            account.name = str(patch.get("name") or "").strip() or account.display_name
+        cookie_changed = False
+        if "cookie" in patch:
+            cookie = str(patch.get("cookie") or "").strip()
+            if cookie != account.cookie:
+                account.cookie = cookie
+                cookie_changed = True
+                self._cookie_jobs[f"acct:{account.id}"] += 1
+                self.account_states[account.id] = local_cookie_state(cookie)
+                # 同步到绑定该账号的任务
+                for task in self.cfg.tasks:
+                    if task.account_id == account.id:
+                        task.cookie = cookie
+                        self._cookie_jobs[task.id] += 1
+                        self.cookie_states[task.id] = local_cookie_state(cookie)
+                        self.notify("cookie_changed", task_id=task.id)
+                        self.notify("task_changed", task_id=task.id, fields=["cookie"])
+        self.notify("accounts_changed")
+        self.schedule_save()
+        if cookie_changed and verify and self.account_states[account.id].state not in (STATE_EMPTY, STATE_MALFORMED):
+            self.verify_account_async(account.id, force=True)
+        return True, ""
+
+    def delete_account(self, account_id: str) -> bool:
+        account = self.cfg.account_by_id(account_id)
+        if account is None:
+            return False
+        self.cfg.accounts = [item for item in self.cfg.accounts if item.id != account_id]
+        self.account_states.pop(account_id, None)
+        for task in self.cfg.tasks:
+            if task.account_id == account_id:
+                task.account_id = ""
+                self.notify("task_changed", task_id=task.id, fields=["account"])
+        self.notify("accounts_changed")
+        self.notify("tasks_changed")
+        self.schedule_save()
+        return True
+
+    def assign_account(self, task_id: str, account_id: str) -> tuple[bool, str]:
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return False, "任务不存在"
+        if not account_id:
+            task.account_id = ""
+            self.notify("task_changed", task_id=task_id, fields=["account"])
+            self.schedule_save()
+            return True, ""
+        account = self.cfg.account_by_id(account_id)
+        if account is None:
+            return False, "账号不存在"
+        task.account_id = account.id
+        task.cookie = account.cookie
+        self._cookie_jobs[task_id] += 1
+        state = self.account_states.get(account.id) or local_cookie_state(account.cookie)
+        self.cookie_states[task_id] = CookieState(
+            state=state.state,
+            message=state.message,
+            uid=state.uid,
+            uname=state.uname,
+            checked_at=state.checked_at,
+            warnings=list(state.warnings),
+            fingerprint=state.fingerprint,
+        )
+        self.notify("tasks_changed")
+        self.notify("task_changed", task_id=task_id, fields=["cookie", "account"])
+        self.notify("cookie_changed", task_id=task_id)
+        self.schedule_save()
+        if state.state in (STATE_UNVERIFIED, STATE_NETWORK_ERROR):
+            self.verify_cookie_async(task_id, force=True)
+        return True, ""
+
+    def verify_account_async(self, account_id: str, force: bool = True) -> None:
+        account = self.cfg.account_by_id(account_id)
+        if account is None:
+            return
+        raw = account.cookie
+        base = local_cookie_state(raw)
+        key = f"acct:{account_id}"
+        if base.state in (STATE_EMPTY, STATE_MALFORMED):
+            self.account_states[account_id] = base
+            self.notify("accounts_changed")
+            return
+        current = self.account_states.get(account_id)
+        if (
+            not force
+            and current is not None
+            and current.fingerprint == base.fingerprint
+            and current.state in (STATE_VALID, STATE_EXPIRED)
+            and current.checked_at
+            and time.time() - current.checked_at < 300
+        ):
+            return
+        if current is not None and current.state == STATE_CHECKING and current.fingerprint == base.fingerprint:
+            return
+        self._cookie_jobs[key] += 1
+        generation = self._cookie_jobs[key]
+        self.account_states[account_id] = CookieState(
+            state=STATE_CHECKING,
+            message="正在验证登录状态…",
+            uid=base.uid,
+            fingerprint=base.fingerprint,
+        )
+        self.notify("accounts_changed")
+        timeout = max(self.cfg.timeout_seconds, 4.0)
+
+        def worker() -> None:
+            result = verify_cookie(raw, timeout=timeout)
+            self._events.put(
+                {
+                    "kind": "_account_verified",
+                    "account_id": account_id,
+                    "generation": generation,
+                    "state": result,
+                }
+            )
+
+        threading.Thread(target=worker, name=f"account-{account_id}", daemon=True).start()
+
+    def _on_account_verified(self, event: dict[str, Any]) -> None:
+        account_id = str(event.get("account_id") or "")
+        key = f"acct:{account_id}"
+        if event.get("generation") != self._cookie_jobs.get(key):
+            return
+        account = self.cfg.account_by_id(account_id)
+        if account is None:
+            return
+        state: CookieState = event["state"]
+        if state.fingerprint != cookie_fingerprint(account.cookie):
+            return
+        self.account_states[account_id] = state
+        meta_changed = False
+        if state.state == STATE_VALID:
+            if state.uid and account.uid != state.uid:
+                account.uid = state.uid
+                meta_changed = True
+            if state.uname and account.uname != state.uname:
+                account.uname = state.uname
+                meta_changed = True
+            log.info("账号「%s」Cookie 验证通过：%s", account.display_name, state.detail)
+        elif state.state == STATE_EXPIRED:
+            log.warning("账号「%s」Cookie 已失效：%s", account.display_name, state.message)
+        for task in self.cfg.tasks:
+            if task.account_id == account_id and task.cookie == account.cookie:
+                self.cookie_states[task.id] = state
+                self.notify("cookie_changed", task_id=task.id)
+                self.notify("task_changed", task_id=task.id, fields=["account"])
+        if meta_changed:
+            self.schedule_save()
+        self.notify("accounts_changed")
+
+    def apply_qr_cookie(
+        self, cookie: str, task_id: str = "", account_id: str = "", name: str = ""
+    ) -> AccountConfig:
+        """扫码登录成功后写入 Cookie：更新账号库并绑定到指定任务。"""
+        cookie = (cookie or "").strip()
+        if not cookie:
+            raise ValueError("扫码成功但没有拿到有效 Cookie")
+        account = self.cfg.account_by_id(account_id) if account_id else None
+        if account is None and task_id:
+            task = self.cfg.task_by_id(task_id)
+            if task is not None and task.account_id:
+                account = self.cfg.account_by_id(task.account_id)
+        if account is None:
+            fp = cookie_fingerprint(cookie)
+            existing = next(
+                (item for item in self.cfg.accounts if item.cookie and cookie_fingerprint(item.cookie) == fp),
+                None,
+            )
+            if existing is not None:
+                account = existing
+            else:
+                account = AccountConfig(
+                    id=new_task_id(),
+                    name=(name or "").strip() or f"扫码账号 {time.strftime('%H:%M')}",
+                    cookie=cookie,
+                )
+                self.cfg.accounts.append(account)
+                log.info("扫码登录成功，已保存账号：%s", account.display_name)
+        account.cookie = cookie
+        self.account_states[account.id] = local_cookie_state(cookie)
+        self._cookie_jobs[f"acct:{account.id}"] += 1
+        self.notify("accounts_changed")
+        if task_id:
+            task = self.cfg.task_by_id(task_id)
+            if task is not None:
+                task.account_id = account.id
+                task.cookie = cookie
+                self._cookie_jobs[task_id] += 1
+                self.cookie_states[task_id] = local_cookie_state(cookie)
+                self.notify("tasks_changed")
+                self.notify("task_changed", task_id=task_id, fields=["cookie", "account"])
+                self.notify("cookie_changed", task_id=task_id)
+                self.verify_cookie_async(task_id, force=True)
+        self.verify_account_async(account.id, force=True)
+        self.schedule_save()
+        return account
+
+    # ------------------------------------------------------------------ 全局设置
+    def update_settings(self, patch: dict[str, Any]) -> tuple[bool, dict[str, str]]:
+        errors: dict[str, str] = {}
+        applied: list[str] = []
+        restarted_history = False
+        for key, raw in patch.items():
+            if key == "timeout_seconds":
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError):
+                    errors[key] = "超时时间必须是数字"
+                    continue
+                if not 1.0 <= value <= 30.0:
+                    errors[key] = "超时时间需要在 1–30 秒之间"
+                    continue
+                self.cfg.timeout_seconds = value
+                applied.append(key)
+            elif key == "history_interval_seconds":
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError):
+                    errors[key] = "弹幕刷新间隔必须是数字"
+                    continue
+                if not MIN_HISTORY_INTERVAL <= value <= MAX_HISTORY_INTERVAL:
+                    errors[key] = f"弹幕刷新间隔需要在 {MIN_HISTORY_INTERVAL:g}–{MAX_HISTORY_INTERVAL:g} 秒之间"
+                    continue
+                self.cfg.history_interval_seconds = value
+                applied.append(key)
+                restarted_history = True
+            elif key == "monitor_interval_seconds":
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError):
+                    errors[key] = "监控间隔必须是数字"
+                    continue
+                if not MIN_MONITOR_INTERVAL <= value <= MAX_MONITOR_INTERVAL:
+                    errors[key] = f"监控间隔需要在 {MIN_MONITOR_INTERVAL:g}–{MAX_MONITOR_INTERVAL:g} 秒之间"
+                    continue
+                self.cfg.monitor_interval_seconds = value
+                applied.append(key)
+            elif key == "record_segment_minutes":
+                try:
+                    value = int(raw)
+                except (TypeError, ValueError):
+                    errors[key] = "分段时长必须是整数"
+                    continue
+                if not MIN_SEGMENT_MINUTES <= value <= MAX_SEGMENT_MINUTES:
+                    errors[key] = f"分段时长需要在 {MIN_SEGMENT_MINUTES}–{MAX_SEGMENT_MINUTES} 分钟之间"
+                    continue
+                self.cfg.record_segment_minutes = value
+                applied.append(key)
+            elif key == "recordings_dir":
+                text = str(raw or "").strip()
+                if not text:
+                    errors[key] = "录播目录不能为空"
+                    continue
+                target = resolve_path(text)
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    errors[key] = f"无法创建目录：{exc}"
+                    continue
+                self.cfg.recordings_dir = store_path(target)
+                applied.append(key)
+        if applied:
+            self.schedule_save()
+            if restarted_history and self.history_live:
+                active = self.history_task_id or self.cfg.active_task_id
+                self.start_history(active, interval=self.cfg.history_interval_seconds)
+            self.notify("settings_changed", fields=applied)
+        return not errors, errors
+
+    def start_services(self) -> None:
+        self.recorder.start()
+        self.downloader.start_scheduler()
 
     # ------------------------------------------------------------------ 任务增删
     def add_task(self, duplicate_id: str | None = None) -> TaskConfig:
@@ -523,6 +853,10 @@ class AppController:
             self.notify("toast", level="warning", message="至少要保留一个任务")
             return False
         self.stop_task(task_id)
+        try:
+            self.recorder.cleanup_task(task_id)
+        except Exception:  # noqa: BLE001
+            log.exception("清理任务录制资源失败")
         if self.history_task_id == task_id:
             self.stop_history(quiet=True)
         self._libraries.pop(task_id, None)
@@ -699,6 +1033,35 @@ class AppController:
         except (MessageFileError, ValueError) as exc:
             return None, str(exc)
         return PoolSource(pool), ""
+
+    def novel_info(self, task_id: str) -> dict[str, Any] | None:
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return None
+        info: dict[str, Any] = {
+            "task_id": task_id,
+            "path": task.novel_path,
+            "resolved_path": str(task.novel_file) if task.novel_file else "",
+            "title": "",
+            "total": 0,
+            "index": max(0, task.novel_index),
+            "chunk_size": task.novel_chunk_size,
+            "preview": "",
+            "error": "",
+        }
+        if not task.novel_path:
+            return info
+        try:
+            book = load_book(resolve_path(task.novel_path), task.novel_chunk_size)
+        except (NovelError, OSError) as exc:
+            info["error"] = str(exc)
+            return info
+        info["title"] = book.title
+        info["total"] = len(book)
+        if len(book):
+            idx = min(task.novel_index, len(book) - 1)
+            info["preview"] = book.chunks[idx]
+        return info
 
     def novel_needs_restart(self, task_id: str) -> bool:
         task = self.cfg.task_by_id(task_id)
@@ -937,10 +1300,6 @@ class AppController:
         task = self.cfg.task_by_id(task_id or self.cfg.active_task_id)
         if task is None:
             return False
-        if not task.cookie:
-            self.history_status = "实时弹幕需要当前任务的 Cookie，请先填写或扫码登录"
-            self.notify("history_changed")
-            return False
         self._stop_history_worker(quiet=True)
         if self.history_task_id != task.id:
             self._ensure_history_state(task.id)
@@ -954,47 +1313,88 @@ class AppController:
         stop = threading.Event()
         self._history_stop = stop
         self.history_live = True
-        self.history_status = f"正在连接直播间弹幕…（每 {interval:g} 秒）"
+        self.history_status = "正在连接直播间弹幕（WebSocket）…"
         self.notify("history_changed")
         task_copy = task.copy()
+
+        def push_items(items: list[HistoryDanmaku], source: str) -> None:
+            self._events.put(
+                {
+                    "kind": "_history_items",
+                    "token": token,
+                    "task_id": task_copy.id,
+                    "items": items,
+                    "interval": interval,
+                    "source": source,
+                }
+            )
 
         def worker() -> None:
             client = BilibiliClient(task_copy.cookie, timeout=10.0)
             try:
                 room = client.resolve_room(task_copy.room_id)
-                while not stop.is_set():
-                    try:
-                        items = client.get_room_history(room.room_id, 60)
-                    except BilibiliError as exc:
-                        self._events.put(
-                            {
-                                "kind": "_history_error",
-                                "token": token,
-                                "task_id": task_copy.id,
-                                "message": str(exc),
-                            }
-                        )
-                        return
-                    self._events.put(
-                        {
-                            "kind": "_history_items",
-                            "token": token,
-                            "task_id": task_copy.id,
-                            "items": items,
-                            "interval": interval,
-                        }
-                    )
-                    if stop.wait(interval):
-                        return
             except BilibiliError as exc:
                 self._events.put(
                     {"kind": "_history_error", "token": token, "task_id": task_copy.id, "message": str(exc)}
                 )
-            except Exception as exc:  # noqa: BLE001
-                log.exception("实时弹幕异常")
-                self._events.put(
-                    {"kind": "_history_error", "token": token, "task_id": task_copy.id, "message": str(exc)}
-                )
+                return
+            real_room = room.room_id or task_copy.room_id
+            self._events.put(
+                {"kind": "_history_room", "token": token, "task_id": task_copy.id, "room": room}
+            )
+
+            # 1) 优先使用 WebSocket 实时弹幕（匿名也可连接，不依赖 gethistory 接口）
+            ws_ok = False
+            failures = 0
+            while not stop.is_set():
+                try:
+                    stream = LiveDanmakuStream(task_copy.cookie, real_room, timeout=10.0)
+
+                    def on_connected() -> None:
+                        self._events.put(
+                            {"kind": "_history_ready", "token": token, "task_id": task_copy.id, "source": "ws"}
+                        )
+
+                    for raw in stream.iter_items(stop, on_connected=on_connected):
+                        ws_ok = True
+                        failures = 0
+                        item = HistoryDanmaku(
+                            uid=str(raw.get("uid") or ""),
+                            nickname=str(raw.get("nickname") or ""),
+                            text=str(raw.get("text") or ""),
+                            timeline=str(raw.get("timeline") or ""),
+                            dm_type=int(raw.get("dm_type") or 0),
+                            is_admin=bool(raw.get("is_admin")),
+                        )
+                        push_items([item], "ws")
+                    if stop.is_set():
+                        return
+                    failures += 1
+                except LiveWsError as exc:
+                    failures += 1
+                    log.debug("实时弹幕 WebSocket 断开：%s", exc)
+                except Exception as exc:  # noqa: BLE001
+                    failures += 1
+                    log.debug("实时弹幕 WebSocket 异常：%s", exc)
+                if (failures >= 2 and not ws_ok) or failures >= 4:
+                    break
+                if stop.wait(2.0):
+                    return
+
+            # 2) 兜底：轮询历史弹幕接口
+            if not stop.is_set():
+                log.info("弹幕 WebSocket 不可用，回退轮询 gethistory 接口")
+                while not stop.is_set():
+                    try:
+                        items = client.get_room_history(real_room, 60)
+                    except BilibiliError as exc:
+                        self._events.put(
+                            {"kind": "_history_error", "token": token, "task_id": task_copy.id, "message": str(exc)}
+                        )
+                        return
+                    push_items(items, "poll")
+                    if stop.wait(interval):
+                        return
 
         thread = threading.Thread(target=worker, name="history-live", daemon=True)
         self._history_thread = thread
@@ -1241,7 +1641,7 @@ class AppController:
         client = BilibiliClient("", timeout=max(self.cfg.timeout_seconds + 3.0, 6.0))
         return client.qr_login_poll(qrcode_key)
 
-    # ------------------------------------------------------------------ 视频下载
+    # ------------------------------------------------------------------ 视频下载 / 订阅
     @staticmethod
     def ffmpeg_dir() -> str | None:
         candidates = [
@@ -1256,195 +1656,165 @@ class AppController:
         found = shutil.which("ffmpeg")
         return str(Path(found).parent) if found else None
 
-    _QUALITY_FORMATS = {
-        "best": "bv*+ba/b",
-        "1080p": "bv*[height<=1080]+ba/b[height<=1080]/b",
-        "720p": "bv*[height<=720]+ba/b[height<=720]/b",
-        "480p": "bv*[height<=480]+ba/b[height<=480]/b",
-        "audio": "ba/b",
-    }
+    def ffmpeg_exe(self) -> str | None:
+        folder = self.ffmpeg_dir()
+        if folder:
+            for name in ("ffmpeg.exe", "ffmpeg"):
+                candidate = Path(folder) / name
+                if candidate.exists():
+                    return str(candidate)
+        return shutil.which("ffmpeg")
+
+    def parse_video(self, url: str) -> dict[str, Any]:
+        return self.downloader.parse_video(url)
+
+    def start_download_from_parse(
+        self,
+        payload: dict[str, Any],
+        quality: str = "best",
+        pages: list[int] | None = None,
+        out_dir: str | Path | None = None,
+        account_id: str = "",
+    ) -> list[Any]:
+        return self.downloader.enqueue_from_parse(
+            payload, quality=quality, pages=pages, out_dir=out_dir, account_id=account_id
+        )
 
     def start_video_download(self, url: str, quality: str = "best", out_dir: str | Path | None = None) -> str:
-        url = (url or "").strip()
-        if not url:
-            raise ValueError("请先输入视频链接")
-        if not (url.startswith("http://") or url.startswith("https://")):
-            raise ValueError("视频链接需要以 http:// 或 https:// 开头")
-        if quality not in self._QUALITY_FORMATS:
-            quality = "best"
-        target = Path(out_dir).expanduser() if out_dir else DOWNLOAD_DIR
-        if not target.is_absolute():
-            target = APP_DIR / target
-        target = target.resolve()
-        target.mkdir(parents=True, exist_ok=True)
-        download_id = uuid.uuid4().hex[:10]
-        state = DownloadState(id=download_id, url=url, quality=quality, out_dir=str(target), title="等待开始…")
-        self.downloads[download_id] = state
-        cancel = threading.Event()
-        self._download_cancel[download_id] = cancel
-        self.notify("download_changed", download_id=download_id)
-        cookie = self.active_task().cookie
-        threading.Thread(
-            target=self._download_worker,
-            args=(download_id, url, quality, target, cookie, cancel),
-            name=f"download-{download_id}",
-            daemon=True,
-        ).start()
-        return download_id
+        return self.downloader.start_video_download(url, quality, out_dir)
 
     def cancel_video_download(self, download_id: str) -> None:
-        event = self._download_cancel.get(download_id)
-        if event:
-            event.set()
+        self.downloader.cancel(download_id)
 
-    def remove_video_download(self, download_id: str) -> None:
-        state = self.downloads.get(download_id)
-        if state and state.status in ("queued", "running"):
-            return
-        self.downloads.pop(download_id, None)
-        self._download_cancel.pop(download_id, None)
-        self.notify("downloads_changed")
+    def remove_video_download(self, download_id: str) -> bool:
+        return self.downloader.remove(download_id)
 
-    @staticmethod
-    def _human_size(value: float) -> str:
-        for unit in ("B", "KB", "MB", "GB"):
-            if value < 1024 or unit == "GB":
-                return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
-            value /= 1024
-        return f"{value:.1f} GB"
+    def public_downloads(self) -> list[dict[str, Any]]:
+        return self.downloader.public_jobs()
 
-    @staticmethod
-    def _human_eta(seconds: float | None) -> str:
-        if seconds is None or seconds < 0:
-            return ""
-        seconds = int(seconds)
-        if seconds >= 3600:
-            return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
-        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+    def subscriptions(self) -> list[dict[str, Any]]:
+        return self.db.list_subscriptions()
 
-    def _download_worker(
-        self, download_id: str, url: str, quality: str, out_dir: Path, cookie: str, cancel: threading.Event
-    ) -> None:
-        cookie_path: str | None = None
+    def add_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.downloader.add_subscription(payload)
+
+    def check_subscription(self, sub_id: str) -> dict[str, Any]:
+        return self.downloader.check_subscription(sub_id)
+
+    def check_all_subscriptions(self, force: bool = True) -> list[dict[str, Any]]:
+        return self.downloader.check_all_subscriptions(force=force)
+
+    def remove_subscription(self, sub_id: str) -> bool:
+        return self.downloader.remove_subscription(sub_id)
+
+    def set_subscription_enabled(self, sub_id: str, enabled: bool) -> None:
+        self.downloader.set_subscription_enabled(sub_id, enabled)
+
+    # ------------------------------------------------------------------ 录播与弹幕工坊
+    def start_recording(self, task_id: str, auto: bool = False) -> tuple[bool, Any]:
         try:
-            import yt_dlp
-
-            if cancel.is_set():
-                raise DownloadCancelled()
-            opts: dict[str, Any] = {
-                "outtmpl": {"default": str(out_dir / "%(title).80s [%(id)s].%(ext)s")},
-                "format": self._QUALITY_FORMATS.get(quality, "bv*+ba/b"),
-                "merge_output_format": "mp4",
-                "noplaylist": True,
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
-                "windowsfilenames": True,
-                "retries": 3,
-                "fragment_retries": 3,
-                "http_headers": {
-                    "Referer": "https://www.bilibili.com/",
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                    ),
-                },
-            }
-            ffmpeg = self.ffmpeg_dir()
-            if ffmpeg:
-                opts["ffmpeg_location"] = ffmpeg
-            if quality == "audio":
-                opts["postprocessors"] = [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "192",
-                    }
-                ]
-            if cookie:
-                parsed = parse_cookie(cookie)
-                if parsed:
-                    tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
-                    cookie_path = tmp.name
-                    tmp.write("# Netscape HTTP Cookie File\n")
-                    for name, value in parsed.items():
-                        tmp.write(f".bilibili.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n")
-                    tmp.close()
-                    opts["cookiefile"] = cookie_path
-
-            last_emit = [0.0]
-
-            def emit(status: str, **extra: Any) -> None:
-                payload = {"kind": "_download_update", "download_id": download_id, "status": status, **extra}
-                self._events.put(payload)
-
-            def hook(data: dict[str, Any]) -> None:
-                if cancel.is_set():
-                    raise DownloadCancelled()
-                if data.get("status") == "downloading":
-                    now = time.monotonic()
-                    if now - last_emit[0] < 0.25:
-                        return
-                    last_emit[0] = now
-                    total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
-                    downloaded = data.get("downloaded_bytes") or 0
-                    progress = (downloaded / total) if total else 0.0
-                    speed = data.get("speed") or 0
-                    eta = self._human_eta(data.get("eta"))
-                    emit(
-                        "running",
-                        progress=max(0.0, min(1.0, progress)),
-                        speed=f"{self._human_size(speed)}/s" if speed else "",
-                        eta=eta,
-                    )
-                elif data.get("status") == "finished":
-                    emit("running", progress=1.0, speed="", eta="正在合并/转码…")
-
-            opts["progress_hooks"] = [hook]
-            emit("running", progress=0.0, speed="", eta="正在解析视频信息…")
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if cancel.is_set():
-                    raise DownloadCancelled()
-                filename = ""
-                try:
-                    requested = info.get("requested_downloads") or []
-                    if requested and requested[0].get("filepath"):
-                        filename = str(requested[0]["filepath"])
-                    else:
-                        filename = str(Path(ydl.prepare_filename(info)))
-                except Exception:  # noqa: BLE001
-                    filename = ""
-                candidate = Path(filename) if filename else None
-                if candidate and not candidate.exists():
-                    for ext in (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".aac", ".flac"):
-                        alt = candidate.with_suffix(ext)
-                        if alt.exists():
-                            candidate = alt
-                            break
-                final_name = str(candidate) if candidate and candidate.exists() else filename
-                emit(
-                    "done",
-                    progress=1.0,
-                    title=str(info.get("title") or ""),
-                    filename=final_name,
-                    speed="",
-                    eta="",
-                )
-                log.info("视频下载完成：%s", final_name or info.get("title") or url)
-        except DownloadCancelled:
-            emit("cancelled", speed="", eta="")
-            log.info("视频下载已取消：%s", url)
+            return True, self.recorder.start_recording(task_id, auto=auto)
+        except (ValueError, RuntimeError, BilibiliError) as exc:
+            return False, str(exc)
         except Exception as exc:  # noqa: BLE001
-            message = str(exc).strip().splitlines()[-1] if str(exc).strip() else exc.__class__.__name__
-            emit("error", error=message, speed="", eta="")
-            log.warning("视频下载失败：%s", exc)
-        finally:
-            if cookie_path:
-                try:
-                    Path(cookie_path).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            log.exception("启动录制失败")
+            return False, str(exc)
+
+    def stop_recording(self, rec_id: str) -> bool:
+        return self.recorder.stop_recording(rec_id)
+
+    def recordings(self, limit: int = 80) -> list[dict[str, Any]]:
+        return self.recorder.public_records(limit)
+
+    def record_detail(self, rec_id: str) -> dict[str, Any] | None:
+        return self.recorder.record_detail(rec_id)
+
+    def collector_status(self, task_id: str) -> dict[str, Any]:
+        return self.recorder.collector_status(task_id)
+
+    def start_collect(self, task_id: str) -> tuple[bool, Any]:
+        try:
+            return True, self.recorder.manual_collect_start(task_id)
+        except ValueError as exc:
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("开始采集弹幕失败")
+            return False, str(exc)
+
+    def stop_collect(self, task_id: str) -> tuple[bool, Any]:
+        try:
+            return True, self.recorder.manual_collect_stop(task_id)
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    def _workshop_rows(self, task_id: str, since: float | None = None) -> tuple[TaskConfig | None, list[dict[str, Any]]]:
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return None, []
+        rows = self.db.danmaku_rows(task.room_id, since=since, limit=50000, desc=False)
+        return task, rows
+
+    def workshop_stats(self, task_id: str) -> dict[str, Any] | None:
+        task, rows = self._workshop_rows(task_id)
+        if task is None:
+            return None
+        stats = workshop_mod.analyze_rows(rows)
+        stats["task_id"] = task_id
+        stats["room_id"] = task.room_id
+        stats["collector"] = self.recorder.collector_status(task_id)
+        return stats
+
+    def workshop_rows(self, task_id: str, limit: int = 100, search: str = "") -> list[dict[str, Any]]:
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return []
+        rows = self.db.danmaku_rows(task.room_id, limit=min(1000, max(1, int(limit))), desc=True)
+        keyword = (search or "").strip().lower()
+        if keyword:
+            rows = [
+                row
+                for row in rows
+                if keyword in str(row.get("text") or "").lower()
+                or keyword in str(row.get("nickname") or "").lower()
+            ]
+        return rows
+
+    def workshop_export(self, task_id: str, fmt: str = "csv") -> tuple[str, bytes, str]:
+        task, rows = self._workshop_rows(task_id)
+        if task is None:
+            raise ValueError("任务不存在")
+        fmt = (fmt or "csv").strip().lower()
+        if fmt == "csv":
+            return "danmaku.csv", workshop_mod.build_csv(rows).encode("utf-8"), "text/csv; charset=utf-8"
+        if fmt == "srt":
+            return "danmaku.srt", workshop_mod.build_srt(rows).encode("utf-8"), "application/x-subrip; charset=utf-8"
+        if fmt == "json":
+            return "danmaku.json", json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8"), "application/json; charset=utf-8"
+        raise ValueError("不支持的导出格式（支持 csv / srt / json）")
+
+    def clear_workshop(self, task_id: str) -> int:
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return 0
+        removed = self.db.clear_danmaku(task.room_id)
+        self.notify("workshop_changed", task_id=task_id)
+        return removed
+
+    def workshop_top_to_library(self, task_id: str, texts: list[str]) -> int:
+        state = self.library_state(task_id)
+        existing = {item.text for item in state.items if not item.is_emoticon}
+        items = list(state.items)
+        added = 0
+        for raw in texts:
+            text = " ".join(str(raw).split())
+            if not text or text in existing or len(text) > MAX_DANMAKU_LENGTH:
+                continue
+            items.append(MessageItem(text=text, weight=1))
+            existing.add(text)
+            added += 1
+        if added:
+            self.set_library_items(task_id, items)
+        return added
 
     # ------------------------------------------------------------------ 事件泵
     def poll_events(self, budget_ms: int = 60) -> int:
@@ -1464,7 +1834,9 @@ class AppController:
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         kind = str(event.get("kind") or "")
-        if kind == "_cookie_verified":
+        if kind == "_account_verified":
+            self._on_account_verified(event)
+        elif kind == "_cookie_verified":
             self._on_cookie_verified(event)
         elif kind == "_detect_result":
             self._on_detect_result(event)
@@ -1481,14 +1853,16 @@ class AppController:
                 self.save_library_now(task_id)
         elif kind == "_single_result":
             self._on_single_result(event)
+        elif kind == "_history_room":
+            self._on_history_room(event)
+        elif kind == "_history_ready":
+            self._on_history_ready(event)
         elif kind == "_history_items":
             self._on_history_items(event)
         elif kind == "_history_error":
             self._on_history_error(event)
         elif kind in ("_emoticon_progress", "_emoticons_result", "_emoticon_error"):
             self._on_emoticon_event(event)
-        elif kind == "_download_update":
-            self._on_download_update(event)
         elif kind == "_runner_error":
             self.notify(
                 "runner_error",
@@ -1579,12 +1953,33 @@ class AppController:
             len(dm.enabled_colors),
         )
 
+    def _record_send(self, task_id: str, text: str, ok: bool, code: int, message: str, target: str) -> None:
+        task = self.cfg.task_by_id(task_id)
+        room_id = task.room_id if task is not None else 0
+        entry = {
+            "task_id": task_id,
+            "room_id": room_id,
+            "text": text,
+            "ok": bool(ok),
+            "code": code,
+            "message": message,
+            "target": target,
+            "at": time.time(),
+        }
+        self.recent_sends.appendleft(entry)
+        try:
+            self.db.add_send_log(task_id, room_id, text, ok, code, message, target)
+        except Exception:  # noqa: BLE001
+            log.exception("写入发送记录失败")
+        self.notify("send_log_changed", task_id=task_id)
+
     def _on_single_result(self, event: dict[str, Any]) -> None:
         result: SingleResult = event["result"]
         self._single_pending.discard(result.task_id)
         self.single_results.append(result)
         self.single_results = self.single_results[-50:]
         self.notify("single_pending", task_id=result.task_id, pending=False)
+        self._record_send(result.task_id, result.text, result.ok, 0 if result.ok else -1, result.message, result.target or "single")
         if result.ok:
             success(log, "单条弹幕发送成功：%s", result.text, extra={"emote_unique": result.emote_unique})
         else:
@@ -1598,6 +1993,41 @@ class AppController:
             target=result.target,
             emote_unique=result.emote_unique,
         )
+
+    def _on_history_room(self, event: dict[str, Any]) -> None:
+        if event.get("token") != self._history_token:
+            return
+        task = self.cfg.task_by_id(str(event.get("task_id") or ""))
+        room = event.get("room")
+        if task is None or room is None:
+            return
+        changed = (
+            task.room_title != room.title
+            or task.anchor_name != room.anchor
+            or task.room_area != room.area
+            or task.room_live_status != room.live_status
+            or task.room_online != room.online
+        )
+        task.room_title = room.title or task.room_title
+        task.anchor_name = room.anchor or task.anchor_name
+        task.room_area = room.area or task.room_area
+        task.room_live_status = room.live_status
+        task.room_online = room.online
+        if changed:
+            self.schedule_save()
+            self.notify(
+                "task_changed",
+                task_id=task.id,
+                fields=["room_title", "anchor_name", "room_area", "room_live_status", "room_online"],
+            )
+
+    def _on_history_ready(self, event: dict[str, Any]) -> None:
+        if event.get("token") != self._history_token or not self.history_live:
+            return
+        if event.get("task_id") != self.history_task_id:
+            return
+        self.history_status = f"实时滚动中 · WebSocket 已连接 · 共 {len(self.history_items)} 条"
+        self.notify("history_changed")
 
     def _on_history_items(self, event: dict[str, Any]) -> None:
         if event.get("token") != self._history_token or not self.history_live:
@@ -1616,9 +2046,13 @@ class AppController:
         if len(self.history_items) > 500:
             self.history_items = self.history_items[-500:]
             self._history_keys = {(i.uid, i.text, i.timeline) for i in self.history_items}
-        interval = event.get("interval") or self.cfg.history_interval_seconds
+        source = str(event.get("source") or "poll")
         was_connecting = self.history_status.startswith("正在连接")
-        self.history_status = f"实时滚动中 · 每 {interval:g} 秒 · 共 {len(self.history_items)} 条"
+        if source == "ws":
+            self.history_status = f"实时滚动中 · WebSocket · 共 {len(self.history_items)} 条"
+        else:
+            interval = event.get("interval") or self.cfg.history_interval_seconds
+            self.history_status = f"实时滚动中 · 每 {interval:g} 秒 · 共 {len(self.history_items)} 条"
         if added or was_connecting:
             self.notify("history_changed")
 
@@ -1654,33 +2088,6 @@ class AppController:
             state.status = f"拉取失败：{event.get('message', '')}"
             self.notify("emoticons_changed", task_id=task_id)
             self.notify("emoticon_progress", task_id=task_id, message=state.status)
-
-    def _on_download_update(self, event: dict[str, Any]) -> None:
-        download_id = str(event.get("download_id") or "")
-        state = self.downloads.get(download_id)
-        if state is None:
-            return
-        status = str(event.get("status") or state.status)
-        state.status = status
-        if "progress" in event:
-            state.progress = float(event.get("progress") or 0.0)
-        if "speed" in event:
-            state.speed = str(event.get("speed") or "")
-        if "eta" in event:
-            state.eta = str(event.get("eta") or "")
-        if "title" in event and event.get("title"):
-            state.title = str(event.get("title"))
-        if "filename" in event:
-            state.filename = str(event.get("filename") or "")
-        if "error" in event:
-            state.error = str(event.get("error") or "")
-        if status == "done":
-            self.notify("downloads_changed")
-            self.notify("toast", level="success", message=f"视频下载完成：{state.title or state.url}")
-        elif status == "error":
-            self.notify("downloads_changed")
-            self.notify("toast", level="error", message=f"视频下载失败：{state.error}")
-        self.notify("download_changed", download_id=download_id)
 
     def _on_runner_event(self, event: dict[str, Any]) -> None:
         kind = str(event.get("kind") or "")
@@ -1726,6 +2133,15 @@ class AppController:
                     self.schedule_save()
                     self.notify("novel_progress", task_id=task_id, index=task.novel_index)
             self.notify("runtime_changed", task_id=task_id)
+        elif kind == "sent":
+            self._record_send(
+                task_id,
+                str(event.get("text") or ""),
+                bool(event.get("ok")),
+                int(event.get("code") or 0),
+                str(event.get("message") or ""),
+                str(event.get("target") or "runner"),
+            )
         elif kind == "schedule":
             runtime.next_at = event.get("next_at")
         elif kind == "permissions":
@@ -1754,8 +2170,14 @@ class AppController:
         for runtime in list(self.runtimes.values()):
             runtime.runner.join(timeout=1.5)
         self.stop_history(quiet=True)
-        for event in self._download_cancel.values():
-            event.set()
+        try:
+            self.recorder.shutdown()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭录制器失败")
+        try:
+            self.downloader.shutdown()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭下载器失败")
         for timer in list(self._library_timers.values()):
             timer.cancel()
         self._library_timers.clear()
@@ -1765,6 +2187,10 @@ class AppController:
                 self._save_timer.cancel()
                 self._save_timer = None
         self.save_now()
+        try:
+            self.db.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _pick_color_mode(task: TaskConfig, config: DanmakuConfig) -> tuple[int, int]:

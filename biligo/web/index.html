@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BiliGo Studio</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/static/css/app.css?v=4.0.0" />
+  <script src="/static/vendor/hls.min.js"></script>
+  <script src="/static/vendor/qrcode.min.js"></script>
+</head>
+<body>
+  <!-- 图标 SVG sprite -->
+  <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.8 12 3.6l8.5 7.2"/><path d="M5.4 9.4V20a1 1 0 0 0 1 1h4.1v-5.6h3v5.6h4.1a1 1 0 0 0 1-1V9.4"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21.5 2.5 10.8 13.2"/><path d="M21.5 2.5 14.8 21.5l-4-8.3-8.3-4z"/></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><path d="M4 6a3 3 0 0 1 3-3h13v15H7a3 3 0 0 0-3 3z"/><path d="M4 21a3 3 0 0 1 3-3h13v3H7a3 3 0 0 1-3-3"/><path d="M8.5 7.8h7.5M8.5 11.4h5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></symbol>
+    <symbol id="i-record" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3v9l-6-3z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></symbol>
+    <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4 4 0 0 0 7 0"/><path d="M9 9.5h.01M15 9.5h.01"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c.8-4 3.8-6 8-6s7.2 2 8 6"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="19" height="17" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 4.8v14.4L19.5 12z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="currentColor" stroke="none"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.2L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.2L20 15.5"/><path d="M20 20v-4.5h-4.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="12" rx="3"/><path d="M15.5 8.5V6a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 6v7A2.5 2.5 0 0 0 6 15.5h2.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/><path d="M10 11v5.5M14 11v5.5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4.5L20 8.5 15.5 4 4 15.5z"/><path d="m13.5 6 4.5 4.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 9.5v4.5M12 17h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8h.01"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 20c.6-3.5 3-5.5 6.5-5.5s5.9 2 6.5 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.6M18 14.8c2 .8 3.2 2.5 3.6 5.2"/></symbol>
+    <symbol id="i-message" viewBox="0 0 24 24"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 20 17h-7l-4.5 3.5V17H4a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 4 5.5z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2.5 4.5 13.5H11L10 21.5l9-11.5h-6.5z"/></symbol>
+    <symbol id="i-live" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.8 4.8a10 10 0 0 0 0 14.4M19.2 4.8a10 10 0 0 1 0 14.4"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2.5"/><path d="M8 20h8M12 16.5V20"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 6.5a2.5 2.5 0 1 0-2.5 2.5H9zM15 6.5A2.5 2.5 0 1 1 17.5 9H15zM9 17.5A2.5 2.5 0 1 1 6.5 15H9zM15 17.5a2.5 2.5 0 1 0 2.5-2.5H15z"/><rect x="9" y="9" width="6" height="6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5S3.5 15.5 3.5 9.3A4.8 4.8 0 0 1 12 6.5a4.8 4.8 0 0 1 8.5 2.8c0 6.2-8.5 11.2-8.5 11.2z"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></symbol>
+    <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 4l3 3M17 20V4M17 4l-3 3M17 20l3-3"/></symbol>
+  </svg>
+
+  <div class="bgfx" aria-hidden="true">
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+    <div class="orb orb-c"></div>
+    <div class="grid-overlay"></div>
+    <div class="vignette"></div>
+  </div>
+
+  <div id="boot" class="boot">
+    <div class="boot-card">
+      <div class="boot-logo"><svg viewBox="0 0 64 64"><defs><linearGradient id="bootGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fb7299"/><stop offset="1" stop-color="#00aeec"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="18" fill="url(#bootGrad)"/><rect x="16" y="20" width="32" height="22" rx="9" fill="#fff"/><path d="M24 44 22 52l9-8z" fill="#fff"/><circle cx="25" cy="31" r="3" fill="#fb7299"/><circle cx="39" cy="31" r="3" fill="#00aeec"/></svg></div>
+      <div class="boot-title">BiliGo <span>Studio</span></div>
+      <div class="boot-sub">正在唤醒直播工作台…</div>
+      <div class="boot-bar"><i></i></div>
+    </div>
+  </div>
+
+  <div id="app" class="app hidden">
+    <aside class="rail">
+      <button class="rail-brand" data-action="go-overview" title="BiliGo Studio">
+        <svg viewBox="0 0 64 64"><defs><linearGradient id="logoGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fb7299"/><stop offset="1" stop-color="#00aeec"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="18" fill="url(#logoGrad)"/><rect x="16" y="20" width="32" height="22" rx="9" fill="#fff"/><path d="M24 44 22 52l9-8z" fill="#fff"/><circle cx="25" cy="31" r="3" fill="#fb7299"/><circle cx="39" cy="31" r="3" fill="#00aeec"/></svg>
+      </button>
+      <nav class="rail-nav" id="railNav"></nav>
+      <div class="rail-bottom">
+        <button class="rail-btn mini" data-action="open-mini" title="迷你控制窗"><svg class="icon"><use href="#i-monitor"></use></svg><span>迷你</span></button>
+        <div class="rail-ver">v4.0</div>
+      </div>
+    </aside>
+
+    <aside class="taskpane">
+      <div class="taskpane-head">
+        <div>
+          <div class="eyebrow">WORKSPACE</div>
+          <div class="pane-title">直播任务</div>
+        </div>
+        <button class="btn primary sm icon-only" data-action="task-add" title="新建任务"><svg class="icon"><use href="#i-plus"></use></svg></button>
+      </div>
+      <div class="taskpane-tools">
+        <button class="btn ghost sm grow" data-action="start-all"><svg class="icon"><use href="#i-play"></use></svg><span>全部启动</span></button>
+        <button class="btn ghost sm grow" data-action="stop-all"><svg class="icon"><use href="#i-stop"></use></svg><span>全部停止</span></button>
+      </div>
+      <div class="task-list" id="taskList"></div>
+      <div class="taskpane-foot">
+        <div class="pane-stat" id="taskSummary">—</div>
+        <div class="pane-hint"><span class="pulse-dot"></span>本地服务在线</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar" id="topbar">
+        <div class="page-heading">
+          <div class="eyebrow" id="pageEyebrow">LIVE STUDIO</div>
+          <div class="page-title" id="pageTitle">工作台</div>
+        </div>
+        <div class="topbar-divider"></div>
+        <div class="task-identity">
+          <span class="live-dot" id="liveDot"></span>
+          <div class="task-id-main">
+            <input class="task-name-input" id="taskNameInput" maxlength="40" spellcheck="false" autocomplete="off" placeholder="任务名称" />
+            <div class="task-meta" id="taskMeta">—</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="cookie-chip" id="cookieChip" data-action="open-cookie" title="Cookie 与扫码登录">
+            <span class="cookie-dot"></span><span class="cookie-text">未填写</span>
+          </button>
+          <button class="icon-btn ghost" id="detectBtn" data-action="detect" title="检测直播间与权限"><svg class="icon"><use href="#i-live"></use></svg></button>
+          <button class="btn primary" id="runBtn" data-action="toggle-run"><svg class="icon"><use href="#i-play"></use></svg><span>启动发送</span></button>
+          <button class="icon-btn ghost" data-action="open-mini" title="迷你控制窗"><svg class="icon"><use href="#i-monitor"></use></svg></button>
+        </div>
+      </header>
+      <section class="content" id="content"></section>
+    </main>
+  </div>
+
+  <!-- 全局持久直播播放器（切换到工作台页面时挂载进插座，避免重建中断播放） -->
+  <div id="playerHost" class="player-host hidden">
+    <video id="liveVideo" playsinline preload="metadata"></video>
+    <div class="danmaku-layer" id="danmakuLayer"></div>
+    <div class="player-top">
+      <div class="player-title-tags">
+        <span class="badge live"><span class="live-dot"></span>LIVE</span>
+        <span class="player-task-name" id="playerTaskName"></span>
+      </div>
+      <div class="player-top-actions">
+        <button class="glass-btn" id="playerDanmakuToggle" title="悬浮弹幕开关">弹</button>
+        <button class="glass-btn" id="playerReload" title="重新连接直播流"><svg class="icon"><use href="#i-refresh"></use></svg></button>
+        <button class="glass-btn" id="playerOpenExternal" title="在浏览器打开直播间"><svg class="icon"><use href="#i-external"></use></svg></button>
+      </div>
+    </div>
+    <div class="player-placeholder" id="playerPlaceholder">
+      <div class="radar"><i></i><i></i><i></i><span class="radar-core"><svg class="icon"><use href="#i-live"></use></svg></span></div>
+      <div class="placeholder-title" id="placeholderTitle">直播舞台</div>
+      <div class="placeholder-sub" id="placeholderSub">点击下方按钮连接当前任务的直播间画面</div>
+      <button class="btn primary" id="playerConnectBtn"><svg class="icon"><use href="#i-play"></use></svg><span>连接直播</span></button>
+    </div>
+    <div class="player-controls">
+      <button class="pctrl" id="playerPlayBtn" title="播放 / 暂停"><svg class="icon"><use href="#i-play"></use></svg></button>
+      <button class="pctrl" id="playerMuteBtn" title="静音"><svg class="icon"><use href="#i-volume"></use></svg></button>
+      <input class="vol-slider" id="playerVolume" type="range" min="0" max="1" step="0.01" value="0.7" />
+      <div class="player-status" id="playerStatus">未连接</div>
+      <div class="player-spacer"></div>
+      <button class="pctrl" id="playerFullscreen" title="全屏"><svg class="icon"><use href="#i-fullscreen"></use></svg></button>
+    </div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="paletteRoot"></div>
+  <div id="toasts" class="toasts"></div>
+
+  <script type="module" src="/static/js/app.js?v=4.0.0"></script>
+</body>
+</html>

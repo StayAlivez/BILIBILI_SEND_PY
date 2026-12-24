@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +30,10 @@ API_HISTORY = "https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory"
 API_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 API_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
 API_LIVE_PLAY_INFO = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+API_VIDEO_VIEW = "https://api.bilibili.com/x/web-interface/view"
+API_VIDEO_PLAYURL = "https://api.bilibili.com/x/player/playurl"
+API_SEASON_ARCHIVES = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+API_LIVE_DANMU_INFO = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -151,6 +156,112 @@ class LivePlayInfo:
     format: str = ""
     qn: int = 0
     qn_desc: str = ""
+    message: str = ""
+
+
+@dataclass
+class LiveStreams:
+    """直播间的可播放/可录制流集合。"""
+
+    available: bool
+    room_id: int = 0
+    play_url: str = ""
+    play_protocol: str = ""
+    play_format: str = ""
+    record_url: str = ""
+    record_protocol: str = ""
+    record_format: str = ""
+    qn: int = 0
+    qn_desc: str = ""
+    message: str = ""
+
+
+@dataclass
+class VideoPage:
+    index: int
+    cid: int
+    title: str = ""
+    duration: int = 0
+
+
+@dataclass
+class VideoSeason:
+    season_id: int = 0
+    mid: int = 0
+    title: str = ""
+    cover: str = ""
+    ep_count: int = 0
+
+
+@dataclass
+class VideoInfo:
+    bvid: str
+    aid: int = 0
+    cid: int = 0
+    title: str = ""
+    cover: str = ""
+    duration: int = 0
+    desc: str = ""
+    owner_mid: int = 0
+    owner_name: str = ""
+    pages: list[VideoPage] = field(default_factory=list)
+    season: VideoSeason | None = None
+
+
+@dataclass
+class VideoStream:
+    id: int
+    url: str
+    backup_urls: list[str] = field(default_factory=list)
+    bandwidth: int = 0
+    codecs: str = ""
+    width: int = 0
+    height: int = 0
+    mime_type: str = ""
+    size: int = 0
+
+
+@dataclass
+class AudioStream:
+    id: int
+    url: str
+    backup_urls: list[str] = field(default_factory=list)
+    bandwidth: int = 0
+    codecs: str = ""
+    mime_type: str = ""
+
+
+@dataclass
+class PlayStreams:
+    quality: int = 0
+    accept_quality: list[int] = field(default_factory=list)
+    accept_desc: list[str] = field(default_factory=list)
+    videos: list[VideoStream] = field(default_factory=list)
+    audios: list[AudioStream] = field(default_factory=list)
+    durls: list[VideoStream] = field(default_factory=list)
+    fetched: bool = True
+    message: str = ""
+
+
+@dataclass
+class SeasonArchive:
+    bvid: str
+    aid: int = 0
+    title: str = ""
+    cover: str = ""
+    duration: int = 0
+    pubdate: int = 0
+    index: int = 0
+
+
+@dataclass
+class SeasonResult:
+    season_id: int = 0
+    mid: int = 0
+    title: str = ""
+    cover: str = ""
+    total: int = 0
+    archives: list[SeasonArchive] = field(default_factory=list)
     message: str = ""
 
 
@@ -426,9 +537,72 @@ class BilibiliClient:
             modes, colors, guard_level=self.get_guard_level(room_id), fetched=True, message=message
         )
 
+    # ------------------------------------------------------------- 直播弹幕 WebSocket 凭据
+    _WBI_TAB = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19,
+        29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    ]
+
+    def _wbi_mixin_key(self) -> str:
+        cached = getattr(self, "_wbi_cache", None)
+        if cached and time.time() - cached[0] < 3600:
+            return cached[1]
+        nav = self._json(f"{API_NAV}?web_location=333.1007", referer="https://www.bilibili.com/")
+        wbi = ((nav.get("data") or {}).get("wbi_img") or {})
+        img_url = str(wbi.get("img_url") or "")
+        sub_url = str(wbi.get("sub_url") or "")
+        if not img_url or not sub_url:
+            raise ApiError("无法获取 B 站 WBI 签名密钥")
+        raw = img_url.rsplit("/", 1)[-1].split(".")[0] + sub_url.rsplit("/", 1)[-1].split(".")[0]
+        if len(raw) < 64:
+            raise ApiError("B 站 WBI 密钥格式异常")
+        mixin = "".join(raw[i] for i in self._WBI_TAB if i < len(raw))[:32]
+        self._wbi_cache = (time.time(), mixin)
+        return mixin
+
+    def wbi_sign(self, params: dict[str, Any]) -> dict[str, Any]:
+        import hashlib
+
+        signed = {str(k): str(v) for k, v in params.items()}
+        signed["wts"] = str(int(time.time()))
+        query = urllib.parse.urlencode(sorted(signed.items()))
+        signed["w_rid"] = hashlib.md5((query + self._wbi_mixin_key()).encode("utf-8")).hexdigest()
+        return signed
+
+    def get_live_danmu_info(self, room_id: int) -> dict[str, Any]:
+        """获取直播间弹幕 WebSocket 的 token 与服务器列表（WBI 签名）。"""
+        params = self.wbi_sign({"id": int(room_id), "type": 0, "web_location": "444.8"})
+        data = self._json(
+            f"{API_LIVE_DANMU_INFO}?{urllib.parse.urlencode(sorted(params.items()))}",
+            referer=f"https://live.bilibili.com/{int(room_id)}",
+        )
+        code = _to_int(data.get("code"), -1)
+        if code != 0:
+            raise ApiError(str(data.get("message") or f"获取弹幕服务器失败（code={code}）"), payload=data)
+        payload = data.get("data") or {}
+        token = str(payload.get("token") or "")
+        hosts = []
+        for item in payload.get("host_list") or []:
+            host = str(item.get("host") or "")
+            if not host:
+                continue
+            hosts.append(
+                {
+                    "host": host,
+                    "wss_port": _to_int(item.get("wss_port"), 2245),
+                    "ws_port": _to_int(item.get("ws_port"), 2244),
+                }
+            )
+        if not token or not hosts:
+            raise ApiError("弹幕服务器信息为空")
+        return {"token": token, "hosts": hosts}
+
     # ------------------------------------------------------------- 直播观看
-    def get_live_play_info(self, room_id: int, qn: int = 10000) -> LivePlayInfo:
-        """获取直播间播放地址（HLS / FLV），失败时返回 available=False。"""
+    _LIVE_ALLOWED_CODECS = ("avc", "h264")
+
+    def get_live_streams(self, room_id: int, qn: int = 10000) -> LiveStreams:
+        """获取直播间可用流：播放优先 HLS，录制优先 FLV。"""
         rid = int(room_id)
         query = urllib.parse.urlencode(
             {
@@ -448,10 +622,10 @@ class BilibiliClient:
                 f"{API_LIVE_PLAY_INFO}?{query}", referer=f"https://live.bilibili.com/{rid}"
             )
         except BilibiliError as exc:
-            return LivePlayInfo(available=False, room_id=rid, message=str(exc))
+            return LiveStreams(available=False, room_id=rid, message=str(exc))
         code = _to_int(data.get("code"), -1)
         if code != 0:
-            return LivePlayInfo(
+            return LiveStreams(
                 available=False,
                 room_id=rid,
                 message=str(data.get("message") or f"获取直播流失败（code={code}）"),
@@ -460,7 +634,7 @@ class BilibiliClient:
         playurl = payload.get("playurl") or {}
         streams = playurl.get("stream") or []
         if not streams:
-            return LivePlayInfo(available=False, room_id=rid, message="主播未开播或当前没有可用直播流")
+            return LiveStreams(available=False, room_id=rid, message="主播未开播或当前没有可用直播流")
 
         qn_names: dict[int, str] = {}
         for item in playurl.get("g_qn_desc") or []:
@@ -469,16 +643,22 @@ class BilibiliClient:
             except (TypeError, ValueError):
                 continue
 
+        # (score, protocol, format, url, qn, codec)
         candidates: list[tuple[int, str, str, str, int, str]] = []
         for stream in streams:
             protocol = str(stream.get("protocol_name") or "")
-            p_rank = 0 if protocol == "http_hls" else (1 if protocol == "http_stream" else 3)
+            if protocol == "http_hls":
+                p_rank = 0
+            elif protocol == "http_stream":
+                p_rank = 1
+            else:
+                p_rank = 3
             for fmt in stream.get("format") or []:
                 format_name = str(fmt.get("format_name") or "")
-                f_rank = 0 if format_name == "ts" else (1 if format_name == "flv" else 2)
+                f_rank = 0 if format_name == "ts" else (1 if format_name == "fmp4" else (2 if format_name == "flv" else 3))
                 for codec in fmt.get("codec") or []:
                     codec_name = str(codec.get("codec_name") or "")
-                    if codec_name and codec_name not in ("avc", "h264"):
+                    if codec_name and codec_name not in self._LIVE_ALLOWED_CODECS:
                         continue
                     current_qn = _to_int(codec.get("current_qn"), 0)
                     for info in codec.get("url_info") or []:
@@ -493,21 +673,358 @@ class BilibiliClient:
                             url = host + base_url + ("&" + extra if extra else "")
                         else:
                             url = host + base_url + ("?" + extra if extra else "")
-                        candidates.append((p_rank * 10 + f_rank, protocol, format_name, url, current_qn, codec_name))
+                        # 同协议/格式内，优先更接近请求的 qn
+                        qn_penalty = abs((current_qn or 10000) - int(qn)) // 100
+                        candidates.append((p_rank * 100 + f_rank * 10 + qn_penalty, protocol, format_name, url, current_qn, codec_name))
                     break
         if not candidates:
-            return LivePlayInfo(available=False, room_id=rid, message="没有找到 H.264 直播流，请尝试在浏览器打开")
-        candidates.sort(key=lambda item: item[0])
-        _rank, protocol, format_name, url, current_qn, _codec = candidates[0]
+            return LiveStreams(
+                available=False, room_id=rid, message="没有找到 H.264 直播流，请尝试在浏览器打开"
+            )
+
+        play_best = min(candidates, key=lambda item: item[0])
+
+        def record_rank(item: tuple[int, str, str, str, int, str]) -> tuple[int, int]:
+            _score, protocol, fmt, *_ = item
+            proto_rank = 0 if (protocol == "http_stream" and fmt == "flv") else (1 if protocol == "http_stream" else (2 if protocol == "http_hls" else 3))
+            return proto_rank, -_score
+
+        record_best = min(candidates, key=record_rank)
+        return LiveStreams(
+            available=True,
+            room_id=rid,
+            play_url=play_best[3],
+            play_protocol=play_best[1],
+            play_format=play_best[2],
+            record_url=record_best[3],
+            record_protocol=record_best[1],
+            record_format=record_best[2],
+            qn=play_best[4],
+            qn_desc=qn_names.get(play_best[4], ""),
+        )
+
+    def get_live_play_info(self, room_id: int, qn: int = 10000) -> LivePlayInfo:
+        """获取直播间播放地址（HLS / FLV），失败时返回 available=False。"""
+        rid = int(room_id)
+        streams = self.get_live_streams(rid, qn=qn)
+        if not streams.available:
+            return LivePlayInfo(available=False, room_id=rid, message=streams.message)
         return LivePlayInfo(
             available=True,
             room_id=rid,
-            url=url,
-            protocol=protocol,
-            format=format_name,
-            qn=current_qn,
-            qn_desc=qn_names.get(current_qn, ""),
+            url=streams.play_url,
+            protocol=streams.play_protocol,
+            format=streams.play_format,
+            qn=streams.qn,
+            qn_desc=streams.qn_desc,
         )
+
+    def get_live_record_info(self, room_id: int, qn: int = 10000) -> LivePlayInfo:
+        """获取适合 ffmpeg 录制（FLV 优先）的直播流地址。"""
+        rid = int(room_id)
+        streams = self.get_live_streams(rid, qn=qn)
+        if not streams.available:
+            return LivePlayInfo(available=False, room_id=rid, message=streams.message)
+        return LivePlayInfo(
+            available=True,
+            room_id=rid,
+            url=streams.record_url,
+            protocol=streams.record_protocol,
+            format=streams.record_format,
+            qn=streams.qn,
+            qn_desc=streams.qn_desc,
+        )
+
+    # ------------------------------------------------------------- 视频下载
+    _BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
+    _AV_RE = re.compile(r"(?:^|[/?&])av(\d+)", re.IGNORECASE)
+
+    def _resolve_redirect(self, url: str, hops: int = 4) -> str:
+        """不自动跟随跳转，逐跳拿到 Location（用于 b23.tv 短链）。"""
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        current = url
+        for _ in range(max(1, hops)):
+            request = urllib.request.Request(
+                current,
+                headers={"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://www.bilibili.com/"},
+                method="GET",
+            )
+            try:
+                with opener.open(request, timeout=max(6.0, self.timeout)) as response:
+                    _ = response.read(1024)
+                return current
+            except urllib.error.HTTPError as exc:
+                location = exc.headers.get("Location") if exc.headers else None
+                if exc.code in (301, 302, 303, 307, 308) and location:
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                return current
+            except (urllib.error.URLError, TimeoutError):
+                return current
+        return current
+
+    def parse_video_url(self, url: str) -> dict[str, Any]:
+        """解析 B 站视频/合集链接或 BV 号。
+
+        返回 ``{"kind": "video", "bvid": ...}`` 或 ``{"kind": "season", "mid": ..., "season_id": ...}``。
+        """
+        text = (url or "").strip()
+        if not text:
+            raise ValueError("请先输入 B 站视频链接或 BV 号")
+        if self._BV_RE.fullmatch(text):
+            return {"kind": "video", "bvid": text}
+        av_match = re.fullmatch(r"av(\d+)", text, re.IGNORECASE)
+        if av_match:
+            return {"kind": "video", "aid": int(av_match.group(1))}
+        if not re.match(r"^https?://", text, re.IGNORECASE):
+            raise ValueError("链接需要以 http:// 或 https:// 开头，或直接填写 BV 号")
+        parsed = urllib.parse.urlparse(text)
+        host = (parsed.hostname or "").lower()
+        if host in ("b23.tv", "bili2233.cn") or host.endswith(".b23.tv"):
+            text = self._resolve_redirect(text)
+            parsed = urllib.parse.urlparse(text)
+            host = (parsed.hostname or "").lower()
+        bv = self._BV_RE.search(text)
+        if bv:
+            return {"kind": "video", "bvid": bv.group(0)}
+        av = self._AV_RE.search(parsed.path + "?" + parsed.query)
+        if av:
+            return {"kind": "video", "aid": int(av.group(1))}
+        if "bilibili.com" in host:
+            path = parsed.path or ""
+            match = re.search(r"/(\d+)/lists/(\d+)", path)
+            if match:
+                return {"kind": "season", "mid": int(match.group(1)), "season_id": int(match.group(2))}
+            match = re.search(r"/(\d+)/channel/collectiondetail", path)
+            if match:
+                sid = urllib.parse.parse_qs(parsed.query).get("sid", [""])[0]
+                if sid.isdigit():
+                    return {"kind": "season", "mid": int(match.group(1)), "season_id": int(sid)}
+            if "collectiondetail" in path:
+                q = urllib.parse.parse_qs(parsed.query)
+                mid = (q.get("mid") or [""])[0]
+                sid = (q.get("sid") or [""])[0]
+                if mid.isdigit() and sid.isdigit():
+                    return {"kind": "season", "mid": int(mid), "season_id": int(sid)}
+        raise ValueError("没有识别到 BV 号或合集链接")
+
+    @staticmethod
+    def _cover_url(value: str) -> str:
+        url = str(value or "").strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        if url.startswith("http://"):
+            url = "https://" + url[7:]
+        return url
+
+    def get_video_info(self, bvid: str | None = None, aid: int | None = None) -> VideoInfo:
+        """获取视频详情（标题、分P、所属合集）。"""
+        params: dict[str, Any] = {"bvid": bvid} if bvid else {"aid": int(aid or 0)}
+        data = self._json(
+            f"{API_VIDEO_VIEW}?{urllib.parse.urlencode(params)}", referer="https://www.bilibili.com/"
+        )
+        code = _to_int(data.get("code"), -1)
+        if code != 0:
+            raise ApiError(str(data.get("message") or f"获取视频信息失败（code={code}）"), payload=data)
+        payload = data.get("data") or {}
+        pages: list[VideoPage] = []
+        for idx, page in enumerate(payload.get("pages") or [], 1):
+            try:
+                cid = int(page.get("cid") or 0)
+                page_index = int(page.get("page") or idx)
+                duration = int(page.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+            if cid <= 0:
+                continue
+            pages.append(
+                VideoPage(
+                    index=page_index,
+                    cid=cid,
+                    title=str(page.get("part") or payload.get("title") or ""),
+                    duration=duration,
+                )
+            )
+        season: VideoSeason | None = None
+        raw_season = payload.get("ugc_season")
+        if isinstance(raw_season, dict) and raw_season:
+            try:
+                ep_count = int(raw_season.get("ep_count") or 0)
+            except (TypeError, ValueError):
+                ep_count = 0
+            season = VideoSeason(
+                season_id=_to_int(raw_season.get("id"), 0),
+                mid=_to_int(raw_season.get("mid"), 0),
+                title=str(raw_season.get("title") or ""),
+                cover=self._cover_url(str(raw_season.get("cover") or "")),
+                ep_count=ep_count,
+            )
+        owner = payload.get("owner") or {}
+        cover = self._cover_url(str(payload.get("pic") or ""))
+        if cover.startswith("http://"):
+            cover = "https://" + cover[7:]
+        return VideoInfo(
+            bvid=str(payload.get("bvid") or bvid or ""),
+            aid=_to_int(payload.get("aid"), 0),
+            cid=_to_int(payload.get("cid"), 0),
+            title=str(payload.get("title") or ""),
+            cover=cover,
+            duration=_to_int(payload.get("duration"), 0),
+            desc=str(payload.get("desc") or ""),
+            owner_mid=_to_int(owner.get("mid"), 0),
+            owner_name=str(owner.get("name") or ""),
+            pages=pages,
+            season=season,
+        )
+
+    def get_video_streams(
+        self, bvid: str | None = None, aid: int | None = None, cid: int = 0, qn: int = 127
+    ) -> PlayStreams:
+        """获取视频 DASH 流（视频 + 音频），失败时抛出 :class:`ApiError`。"""
+        params: dict[str, Any] = {
+            "cid": int(cid),
+            "qn": int(qn),
+            "fnval": 4048,
+            "fnver": 0,
+            "fourk": 1,
+        }
+        if bvid:
+            params["bvid"] = bvid
+        else:
+            params["avid"] = int(aid or 0)
+        data = self._json(
+            f"{API_VIDEO_PLAYURL}?{urllib.parse.urlencode(params)}",
+            referer="https://www.bilibili.com/",
+        )
+        code = _to_int(data.get("code"), -1)
+        if code != 0:
+            raise ApiError(str(data.get("message") or f"获取视频流失败（code={code}）"), payload=data)
+        payload = data.get("data") or {}
+        result = PlayStreams(
+            quality=_to_int(payload.get("quality"), 0),
+            accept_quality=[_to_int(x, 0) for x in (payload.get("accept_quality") or []) if _to_int(x, 0) > 0],
+            accept_desc=[str(x) for x in (payload.get("accept_description") or [])],
+        )
+        dash = payload.get("dash") or {}
+        for item in dash.get("video") or []:
+            url = str(item.get("baseUrl") or item.get("base_url") or "")
+            if not url:
+                continue
+            backup = [
+                str(u)
+                for u in (item.get("backupUrl") or item.get("backup_url") or [])
+                if u
+            ]
+            result.videos.append(
+                VideoStream(
+                    id=_to_int(item.get("id"), 0),
+                    url=url,
+                    backup_urls=backup,
+                    bandwidth=_to_int(item.get("bandwidth"), 0),
+                    codecs=str(item.get("codecs") or ""),
+                    width=_to_int(item.get("width"), 0),
+                    height=_to_int(item.get("height"), 0),
+                    mime_type=str(item.get("mimeType") or item.get("mime_type") or ""),
+                )
+            )
+        for item in dash.get("audio") or []:
+            url = str(item.get("baseUrl") or item.get("base_url") or "")
+            if not url:
+                continue
+            backup = [
+                str(u)
+                for u in (item.get("backupUrl") or item.get("backup_url") or [])
+                if u
+            ]
+            result.audios.append(
+                AudioStream(
+                    id=_to_int(item.get("id"), 0),
+                    url=url,
+                    backup_urls=backup,
+                    bandwidth=_to_int(item.get("bandwidth"), 0),
+                    codecs=str(item.get("codecs") or ""),
+                    mime_type=str(item.get("mimeType") or item.get("mime_type") or ""),
+                )
+            )
+        for item in payload.get("durl") or []:
+            url = str(item.get("url") or "")
+            if not url:
+                continue
+            result.durls.append(
+                VideoStream(
+                    id=result.quality,
+                    url=url,
+                    backup_urls=[str(u) for u in (item.get("backup_url") or []) if u],
+                    size=_to_int(item.get("size"), 0),
+                    bandwidth=0,
+                )
+            )
+        if not result.videos and not result.durls:
+            raise ApiError("该视频没有可下载的视频流（可能需要登录或大会员）", payload=data)
+        return result
+
+    def get_season_archives(self, mid: int, season_id: int, page_num: int = 1, page_size: int = 30) -> SeasonResult:
+        """获取合集（season）的分页视频列表，无需 WBI 签名。"""
+        params = {
+            "mid": int(mid),
+            "season_id": int(season_id),
+            "sort_reverse": "false",
+            "page_num": max(1, int(page_num)),
+            "page_size": max(1, min(100, int(page_size))),
+        }
+        data = self._json(
+            f"{API_SEASON_ARCHIVES}?{urllib.parse.urlencode(params)}",
+            referer=f"https://space.bilibili.com/{int(mid)}/lists/{int(season_id)}",
+        )
+        code = _to_int(data.get("code"), -1)
+        if code != 0:
+            return SeasonResult(
+                season_id=int(season_id), mid=int(mid), message=str(data.get("message") or f"获取合集失败（code={code}）")
+            )
+        payload = data.get("data") or {}
+        meta = payload.get("meta") or {}
+        page = payload.get("page") or {}
+        archives: list[SeasonArchive] = []
+        for index, item in enumerate(payload.get("archives") or [], 1):
+            bvid = str(item.get("bvid") or "")
+            if not bvid:
+                continue
+            archives.append(
+                SeasonArchive(
+                    bvid=bvid,
+                    aid=_to_int(item.get("aid"), 0),
+                    title=str(item.get("title") or ""),
+                    cover=self._cover_url(str(item.get("pic") or item.get("cover") or "")),
+                    duration=_to_int(item.get("duration"), 0),
+                    pubdate=_to_int(item.get("pubdate"), 0),
+                    index=(int(page_num) - 1) * int(page_size) + index,
+                )
+            )
+        return SeasonResult(
+            season_id=_to_int(meta.get("season_id"), int(season_id)),
+            mid=_to_int(meta.get("mid"), int(mid)),
+            title=str(meta.get("title") or meta.get("name") or ""),
+            cover=self._cover_url(str(meta.get("cover") or "")),
+            total=_to_int(meta.get("total"), _to_int(page.get("total"), len(archives))),
+            archives=archives,
+        )
+
+    def get_all_season_archives(self, mid: int, season_id: int, page_limit: int = 30) -> SeasonResult:
+        """分页拉取整个合集（最多 page_limit 页 × 30 条）。"""
+        merged: SeasonResult | None = None
+        for page in range(1, page_limit + 1):
+            part = self.get_season_archives(mid, season_id, page_num=page, page_size=30)
+            if not merged:
+                merged = part
+            else:
+                merged.archives.extend(part.archives)
+            if not part.archives or len(merged.archives) >= max(1, part.total) or len(part.archives) < 30:
+                break
+        return merged or SeasonResult(season_id=int(season_id), mid=int(mid), message="合集为空")
 
     # ------------------------------------------------------------- 扫码登录
     def qr_login_generate(self) -> tuple[str, str]:

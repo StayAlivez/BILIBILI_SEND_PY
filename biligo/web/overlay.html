@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BiliGo OBS Overlay</title>
+  <link rel="stylesheet" href="/static/css/overlay.css?v=4.0.0" />
+</head>
+<body>
+  <div id="overlay" class="overlay">
+    <div class="ov-card">
+      <div class="ov-head">
+        <div class="ov-brand"><span class="ov-logo"></span><span>BiliGo</span><span class="ov-live" id="ovLive"><i></i>LIVE</span></div>
+        <div class="ov-task" id="ovTask">未选择任务</div>
+        <div class="ov-stat" id="ovStat">—</div>
+      </div>
+      <div class="ov-divider"></div>
+      <div class="ov-feed" id="ovFeed">
+        <div class="ov-empty">等待弹幕发送…</div>
+      </div>
+      <div class="ov-foot" id="ovFoot">BiliGo Studio</div>
+    </div>
+    <div class="ov-offline" id="ovOffline">BiliGo 未运行或连接中断</div>
+  </div>
+  <script type="module" src="/static/js/overlay.js?v=4.0.0"></script>
+</body>
+</html>

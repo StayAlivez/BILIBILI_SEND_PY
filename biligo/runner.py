@@ -253,6 +253,14 @@ class DanmakuRunner:
                     return f"连续 {streak} 次发送失败，已自动停止发送。", False
 
             self.emit(
+                "sent",
+                text=item.display_text,
+                ok=bool(result.ok),
+                code=int(result.code),
+                message="" if result.ok else str(result.message),
+                target="runner",
+            )
+            self.emit(
                 "progress",
                 total=self.total,
                 ok=self.ok,
