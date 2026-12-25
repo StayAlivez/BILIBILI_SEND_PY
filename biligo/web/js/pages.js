@@ -221,8 +221,10 @@ export function sendPage(app) {
         </div>
         <div class="kv"><span class="kv-key">消息文件</span><span class="kv-val mono" title="${esc(task.messages_file)}">${esc((task.messages_file || '').split('/').pop())}</span></div>
         <div class="kv"><span class="kv-key">消息池</span><span class="kv-val" id="sendPoolSummary">${esc(poolSummary)}</span></div>
-        <div class="row" style="margin-top:10px">
+        <div class="row wrap" style="margin-top:10px">
           <button class="btn ghost sm" data-action="goto-library">${icon('library')} 编辑消息库</button>
+          <button class="btn ghost sm" data-action="lib-switch">${icon('folder')} 切换消息文件</button>
+          <button class="btn ghost sm" data-action="lib-clone">${icon('copy')} 新建独立副本</button>
           <button class="btn ghost sm" data-action="reload-library">${icon('refresh')} 重新载入</button>
         </div>
       </div>`;
@@ -270,8 +272,40 @@ export function sendPage(app) {
   const singleEmote = app.singleEmote;
   const singleLen = singleText.length + (singleEmote ? singleEmote.name.length + 2 : 0);
   const singlePending = !!rt.single_pending;
+  const isLive = Number(task.room_live_status) === 1;
   return `<div class="page-enter send-layout">
     <div class="stack">
+      <div class="card room-card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">${icon('live')} 直播间</div>
+            <div class="card-sub">每个任务独立绑定直播间；修改后立即生效并重置房间信息</div>
+          </div>
+          <div class="row wrap" style="gap:6px">
+            <span class="badge ${isLive ? 'pink' : 'outline'}">${isLive ? '直播中' : '未开播 / 未检测'}</span>
+            <button class="btn ghost sm" data-action="open-room">${icon('external')} 打开直播间</button>
+          </div>
+        </div>
+        <div class="row wrap" style="gap:12px;align-items:flex-end">
+          <div class="field" style="min-width:190px;flex:0 1 220px">
+            <label class="field-label">直播间号</label>
+            <div class="row" style="gap:6px">
+              <input class="input grow" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 22676119" value="${task.room_id}" data-task-number="room_id" />
+              <button class="btn ghost icon-only" data-action="detect" title="检测直播间与权限">${icon('live')}</button>
+            </div>
+            <div class="field-error" data-error-for="room_id"></div>
+          </div>
+          <div style="flex:1;min-width:180px">
+            <div class="field-label">房间信息</div>
+            <div class="row wrap" style="gap:6px;min-height:34px;align-items:center">
+              <span class="badge">房间 ${task.room_id}</span>
+              ${task.anchor_name ? `<span class="badge cyan">${esc(task.anchor_name)}</span>` : ''}
+              ${task.room_title ? `<span class="field-hint" title="${esc(task.room_title)}">${esc(task.room_title)}</span>` : `<span class="field-hint">点击右侧按钮检测主播与标题</span>`}
+              ${task.room_online ? `<span class="field-hint">· ${fmtNumber(task.room_online)} 人气</span>` : ''}
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="card glow">
         <div class="card-head">
           <div><div class="card-title">${icon('layers')} 内容来源</div><div class="card-sub">每个任务独立配置消息库、说书人进度与复读策略</div></div>
@@ -453,6 +487,7 @@ export function libraryPage(app) {
   const usable = items.filter((i) => i.usable).length;
   const selectedItem = lib.selected >= 0 && lib.selected < items.length ? items[lib.selected] : null;
   const draft = app.libDraft || { text: selectedItem?.msg || '', weight: selectedItem?.weight ?? 1 };
+  const shareCount = (app.tasks || []).filter((x) => (x.messages_file || '') === (task.messages_file || '')).length;
   return `<div class="page-enter">
     <div class="card glow" style="margin-bottom:14px">
       <div class="card-head" style="margin-bottom:8px">
@@ -471,8 +506,11 @@ export function libraryPage(app) {
         <span class="badge cyan">共 ${items.length} 条</span>
         <span class="badge green">可用 ${usable} 条</span>
         <span class="badge ${items.length > usable ? 'amber' : ''}">停用 ${items.length - usable} 条</span>
-        <span class="field-hint" style="margin-left:auto">每个任务使用独立消息文件；删空后也能正确保存为空列表</span>
+        <button class="btn ghost sm" data-action="lib-switch">${icon('folder')} 切换消息文件</button>
+        <button class="btn ghost sm" data-action="lib-clone">${icon('copy')} 新建独立副本</button>
+        <span class="field-hint" style="margin-left:auto">每个任务可使用独立消息文件；删空后也能正确保存为空列表</span>
       </div>
+      ${shareCount > 1 ? `<div class="hint-box warn" style="margin-top:10px">${icon('alert')}<span>当前有 <b>${shareCount}</b> 个任务共用同一个消息文件 <b>${esc((task.messages_file || '').split(/[\\/]/).pop())}</b>。点击「新建独立副本」可为当前任务拆分为独立文件；「切换消息文件」可选择其它 JSON。</span></div>` : ''}
     </div>
     <div class="library-layout">
       <div class="card">
@@ -1025,7 +1063,7 @@ export function settingsPage(app) {
         </div>
       </div>
       <div class="card glow cyan">
-        <div class="card-head"><div><div class="card-title">${icon('sparkles')} 关于 BiliGo</div><div class="card-sub">B 站直播助手 / 录播工作台</div></div><span class="badge pink">v${esc(app.settings?.version || '4.0.0')}</span></div>
+        <div class="card-head"><div><div class="card-title">${icon('sparkles')} 关于 BiliGo</div><div class="card-sub">B 站直播助手 / 录播工作台</div></div><span class="badge pink">v${esc(app.settings?.version || '4.0.1')}</span></div>
         <div class="about-grid">
           <div class="about-chip"><div class="k">技术基线</div><div class="v">Python 标准库 + 本地 Web UI</div></div>
           <div class="about-chip"><div class="k">界面渲染</div><div class="v">Microsoft Edge 应用窗口</div></div>

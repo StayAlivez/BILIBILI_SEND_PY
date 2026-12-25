@@ -13,10 +13,13 @@ import {
 } from './pages.js';
 import {
   openCookieModal, openQrModal, openFilePicker, openAccountModal, openEmojiPicker, openCommandPalette,
-  openReplayModal,
+  openReplayModal, openNewTaskModal,
 } from './modals.js';
 
-const pageParam = new URLSearchParams(window.location.search).get('page');
+const searchParams = new URLSearchParams(window.location.search);
+const pageParam = searchParams.get('page');
+const isMiniWindow = searchParams.has('mini');
+const miniWindowToken = searchParams.get('w') || '';
 const savedPage = pageParam || localStorage.getItem('biligo.page') || 'overview';
 
 const app = {
@@ -78,12 +81,17 @@ function sleep(ms) {
 // 初始化
 // ============================================================================
 async function boot() {
-  if (new URLSearchParams(window.location.search).has('mini')) {
+  if (isMiniWindow) {
     await initMini();
     return;
   }
   app.player = new LivePlayer(app);
-  await refresh(false, true);
+  const ok = await refresh(false, true);
+  if (!ok) {
+    // 初始数据读取失败：保留启动页上的错误提示，避免进入空白界面
+    renderBootError(lastRefreshError || '无法连接本地服务');
+    return;
+  }
   connectEvents(onEvent);
   startTick();
   bindGlobalEvents();
@@ -95,18 +103,29 @@ async function boot() {
   setInterval(ping, 2500);
 }
 
+function renderBootError(message) {
+  const bootEl = $('#boot');
+  if (!bootEl) return;
+  bootEl.classList.remove('done');
+  bootEl.innerHTML = `<div class="boot-card"><div class="boot-title">BiliGo <span>Studio</span></div><div class="boot-sub" style="color:#ffb3c1;max-width:420px;text-align:center">${esc(message)}</div><div class="boot-sub">请检查本地服务或安全软件拦截后重试；也可以直接刷新页面。</div></div>`;
+}
+
 async function ping() {
   try {
-    await fetch('/api/ping', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const qs = isMiniWindow ? `?mini=1${miniWindowToken ? `&w=${encodeURIComponent(miniWindowToken)}` : ''}` : '';
+    await fetch(`/api/ping${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   } catch {}
 }
+
+let lastRefreshError = '';
 
 async function refresh(render = false, initial = false) {
   if (app._refreshing) {
     app._refreshQueued = app._refreshQueued || render;
-    return;
+    return true;
   }
   app._refreshing = true;
+  let success = true;
   const prevActiveId = app.active?.id;
   try {
     const data = await api('/api/bootstrap');
@@ -125,7 +144,7 @@ async function refresh(render = false, initial = false) {
     if (activeChanged) onActiveChanged();
     renderShell();
     if (initial) {
-      return;
+      return true;
     }
     if (render || activeChanged) {
       await renderPage();
@@ -133,8 +152,10 @@ async function refresh(render = false, initial = false) {
       softUpdatePage();
     }
   } catch (err) {
+    success = false;
+    lastRefreshError = err.message || String(err);
     if (initial) {
-      $('#boot').innerHTML = `<div class="boot-card"><div class="boot-title">无法连接本地服务</div><div class="boot-sub">${esc(err.message)}</div></div>`;
+      $('#boot').innerHTML = `<div class="boot-card"><div class="boot-title">无法连接本地服务</div><div class="boot-sub">${esc(err.message || String(err))}</div></div>`;
     }
     console.warn('refresh failed', err);
   } finally {
@@ -145,6 +166,7 @@ async function refresh(render = false, initial = false) {
       refresh(queued === true);
     }
   }
+  return success;
 }
 
 function scheduleRefresh(render = false) {
@@ -826,6 +848,35 @@ async function importLibrary() {
   input.click();
 }
 
+async function switchLibraryFile() {
+  const t = task();
+  if (!t) return;
+  const path = await openFilePicker(app, { kind: 'json', title: '选择该任务使用的消息库（JSON）' });
+  if (!path) return;
+  if (path === t.messages_file) return;
+  const ok = await patchTask({ messages_file: path }, { rerender: false });
+  if (!ok) return;
+  await ensureLibrary(t.id, true);
+  toast('已切换当前任务的消息库文件', 'success', 1800);
+  await renderPage();
+}
+
+async function cloneLibraryFile() {
+  const t = task();
+  if (!t) return;
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(t.id)}/library/clone`, { method: 'POST', body: {} });
+    if (res.task) Object.assign(t, res.task);
+    await ensureLibrary(t.id, true);
+    await refresh(false);
+    await renderPage();
+    const name = (res.path || '').split(/[\\/]/).pop();
+    toast(`已创建独立消息库${name ? `：${name}` : ''}`, 'success', 2200);
+  } catch (err) {
+    toast(err.message || '创建独立消息库失败', 'error');
+  }
+}
+
 // ============================================================================
 // 弹幕工坊
 // ============================================================================
@@ -1301,13 +1352,7 @@ async function selectTask(id) {
 }
 
 async function addTask() {
-  try {
-    await api('/api/tasks', { method: 'POST', body: { action: 'add' } });
-    toast('已新建任务', 'success', 1800);
-    await refresh(true);
-  } catch (err) {
-    toast(err.message, 'error');
-  }
+  openNewTaskModal(app);
 }
 
 async function duplicateTask(id) {
@@ -1581,6 +1626,10 @@ async function onGlobalClick(event) {
       stop(); await toggleRun(); return;
     case 'detect':
       stop(); await detectTask(); return;
+    case 'open-room':
+      stop();
+      window.open(`https://live.bilibili.com/${t?.room_id || ''}`, '_blank');
+      return;
     case 'open-cookie':
       stop(); openCookieModal(app); return;
 
@@ -1646,6 +1695,10 @@ async function onGlobalClick(event) {
       stop(); await ensureLibrary(t.id, true); toast('消息库已刷新', 'success', 1500); await renderPage(); return;
     case 'lib-import':
       stop(); await importLibrary(); return;
+    case 'lib-switch':
+      stop(); await switchLibraryFile(); return;
+    case 'lib-clone':
+      stop(); await cloneLibraryFile(); return;
 
     // 工作台 / 工坊
     case 'chat-send':
@@ -1944,6 +1997,14 @@ async function onGlobalChange(event) {
   if (el.dataset.taskNumber) {
     const field = el.dataset.taskNumber;
     const value = Number(el.value);
+    if (field === 'room_id') {
+      if (!Number.isFinite(value) || value <= 0) {
+        markTaskFieldError('room_id', '请输入有效的正整数直播间号');
+        return;
+      }
+      await patchTask({ room_id: value }, { rerender: true });
+      return;
+    }
     clearTaskFieldErrors({ [field]: value });
     await patchTask({ [field]: value }, { rerender: false });
     return;
@@ -2035,15 +2096,24 @@ async function initMini() {
   document.body.appendChild(shell);
   let state = null;
   let busy = false;
+  let loadError = '';
   let lastMessage = '就绪';
   const render = () => {
     if (!state) {
-      shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">正在连接 BiliGo…</div></div>`;
+      shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">BiliGo 迷你控制窗</div></div>
+        <div class="mini-body">
+          <div class="mini-meta">${loadError ? `连接失败：${esc(loadError)}` : '正在连接本地服务…'}</div>
+          ${loadError ? `<button class="btn primary" data-mini-action="retry">${icon('refresh')} 重试连接</button>` : ''}
+        </div>`;
       return;
     }
     const tasks = state.tasks || [];
     const t = tasks.find((x) => x.id === state.active_task_id) || tasks[0];
-    if (!t) return;
+    if (!t) {
+      shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">BiliGo 迷你控制窗</div></div>
+        <div class="mini-body"><div class="mini-meta">还没有任务，请回到主窗口新建任务</div></div>`;
+      return;
+    }
     const running = !!t.runtime?.running;
     const live = Number(t.room_live_status) === 1;
     const stat = t.cookie_state?.label || '未填写';
@@ -2053,7 +2123,7 @@ async function initMini() {
         <select class="mini-task-select" id="miniTaskSelect">${tasks.map((x) => `<option value="${x.id}" ${x.id === t.id ? 'selected' : ''}>${esc(x.name)} · 房间 ${x.room_id}</option>`).join('')}</select>
         <span class="mini-status"><span class="live-dot ${live ? 'on' : running ? 'run' : ''}"></span>${running ? '发送中' : live ? '直播中' : '待命'}</span>
       </div>
-      <div class="mini-meta">${esc(stat)}${t.anchor_name ? ` · ${esc(t.anchor_name)}` : ''}${t.recording ? ' · 录制中' : ''}</div>
+      <div class="mini-meta">${esc(stat)} · 房间 ${t.room_id}${t.anchor_name ? ` · ${esc(t.anchor_name)}` : ''}${t.recording ? ' · 录制中' : ''}</div>
       <div class="mini-row">
         <button class="btn ${running ? 'danger' : 'primary'}" data-mini-action="toggle-run" style="flex:1">${icon(running ? 'stop' : 'play')} ${running ? '停止发送' : '启动发送'}</button>
         <button class="btn ghost" data-mini-action="toggle-record">${icon('record')} ${t.recording ? '停止录制' : '录制'}</button>
@@ -2096,9 +2166,11 @@ async function initMini() {
     try {
       const res = await api('/api/bootstrap');
       state = res;
+      loadError = '';
       render();
     } catch (err) {
-      lastMessage = err.message;
+      loadError = err.message || '无法连接本地服务';
+      lastMessage = loadError;
       render();
     } finally {
       busy = false;
@@ -2106,8 +2178,16 @@ async function initMini() {
   };
   shell.addEventListener('click', async (event) => {
     const btn = event.target.closest('[data-mini-action]');
-    if (!btn || !state) return;
+    if (!btn) return;
+    if (btn.dataset.miniAction === 'retry') {
+      loadError = '';
+      render();
+      await load();
+      return;
+    }
+    if (!state) return;
     const t = (state.tasks || []).find((x) => x.id === state.active_task_id) || state.tasks[0];
+    if (!t) return;
     const action = btn.dataset.miniAction;
     try {
       if (action === 'toggle-run') {
@@ -2136,6 +2216,7 @@ async function initMini() {
       render();
     }
   });
+  render();
   await load();
   setInterval(load, 1800);
   ping();
@@ -2150,8 +2231,19 @@ Object.assign(app, {
 // 启动
 boot().catch((err) => {
   console.error(err);
+  const msg = err.message || String(err);
+  if (document.body.classList.contains('mini-mode')) {
+    let shell = document.querySelector('.mini-shell');
+    if (!shell) {
+      shell = document.createElement('div');
+      shell.className = 'mini-shell';
+      document.body.appendChild(shell);
+    }
+    shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">BiliGo 迷你控制窗</div></div><div class="mini-body"><div class="mini-body-msg">启动失败：${esc(msg)}</div></div>`;
+    return;
+  }
   const bootEl = $('#boot');
   if (bootEl) {
-    bootEl.innerHTML = `<div class="boot-card"><div class="boot-title">BiliGo 启动失败</div><div class="boot-sub">${esc(err.message || String(err))}</div></div>`;
+    bootEl.innerHTML = `<div class="boot-card"><div class="boot-title">BiliGo 启动失败</div><div class="boot-sub">${esc(msg)}</div></div>`;
   }
 });

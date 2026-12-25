@@ -2,6 +2,12 @@
 
 不引入 Qt / WebView 封装库：界面资源全部在本地 HTTP 服务上，
 Edge 只负责渲染，变成无地址栏、带独立配置目录的桌面窗口。
+
+关键点：
+* 每次打开窗口都使用全新的独立 user-data-dir（放在当前用户可写的 LOCALAPPDATA），
+  避免 Edge 单实例复用/配置目录锁导致“窗口一片空白”；
+* 关闭窗口时按配置目录标签精确结束对应 Edge 进程（Edge 启动进程可能已交棒退出）；
+* 临时配置目录在后台清理，未及清理的由下次启动按 PID 是否存活自动回收，不阻塞退出。
 """
 
 from __future__ import annotations
@@ -11,9 +17,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
 
-from .config import APP_DIR
+from .config import APP_DIR, APP_NAME
 
 log = logging.getLogger(__name__)
 
@@ -51,30 +61,146 @@ def find_edge() -> str | None:
     return None
 
 
-def _profile_dir(mini: bool) -> Path:
-    folder = APP_DIR / "cache" / ("edge-profile-mini" if mini else "edge-profile")
+def profile_root() -> Path:
+    """Edge 临时配置目录的根位置：优先当前用户 LOCALAPPDATA，必定可写。"""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if local:
+            candidates.append(Path(local) / APP_NAME / "edge-profiles")
+    else:
+        candidates.append(Path.home() / ".cache" / "biligo" / "edge-profiles")
+    candidates.append(APP_DIR / "cache" / "edge-profiles")
+    for folder in candidates:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / f".probe-{os.getpid()}"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return folder
+        except OSError:
+            continue
+    fallback = Path(tempfile.gettempdir()) / APP_NAME / "edge-profiles"
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return fallback
+
+
+def new_profile_dir(mini: bool) -> Path:
+    """为单个窗口创建独立的全新配置目录（每次启动都不复用，杜绝残留锁）。"""
+    kind = "mini" if mini else "main"
+    tag = f"{kind}-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    folder = profile_root() / tag
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def cleanup_stale_profiles(max_age_hours: float = 12.0) -> None:
+    """清理已退出实例遗留的 Edge 临时配置目录（按目录名里的进程号判断是否仍在运行）。"""
+    try:
+        root = profile_root()
+        cutoff = time.time() - max(0.1, max_age_hours) * 3600.0
+        for child in list(root.iterdir()):
+            try:
+                if not child.is_dir():
+                    continue
+                parts = child.name.split("-")
+                pid = 0
+                if len(parts) >= 3 and parts[0] in ("main", "mini") and parts[1].isdigit():
+                    pid = int(parts[1])
+                stale = False
+                if pid:
+                    if pid == os.getpid() or _pid_alive(pid):
+                        continue
+                    stale = True
+                elif child.stat().st_mtime < cutoff:
+                    stale = True
+                if stale:
+                    # 刚退出实例的文件句柄可能还没释放，重试几次
+                    for _ in range(8):
+                        shutil.rmtree(child, ignore_errors=True)
+                        if not child.exists():
+                            break
+                        time.sleep(0.6)
+            except OSError:
+                continue
+    except OSError:
+        return
+
+
+def _schedule_profile_cleanup(folder: Path, delay: float = 0.8) -> None:
+    """后台尝试删除刚关闭窗口的临时配置目录；进程退出时未删完的留待下次启动回收。"""
+    def run() -> None:
+        time.sleep(delay)
+        for _ in range(3):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                return
+            time.sleep(0.5)
+
+    try:
+        threading.Thread(target=run, name="edge-profile-cleanup", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def launch_window(url: str, *, mini: bool = False) -> subprocess.Popen[bytes] | None:
     """打开 Edge app 窗口；返回进程句柄（找不到 Edge 时返回 None）。"""
     edge = find_edge()
     if not edge:
+        log.warning("未找到可用的 Edge / Chromium")
+        return None
+    try:
+        profile = new_profile_dir(mini)
+    except OSError as exc:
+        log.warning("创建 Edge 临时配置目录失败：%s", exc)
         return None
     size = "480,310" if mini else "1480,940"
     position = "1180,680" if mini else "120,60"
     cmd = [
         edge,
         f"--app={url}",
-        f"--user-data-dir={_profile_dir(mini)}",
+        f"--user-data-dir={profile}",
         f"--window-size={size}",
         f"--window-position={position}",
         "--no-first-run",
         "--no-default-browser-check",
         "--hide-crash-restore-bubble",
+        "--disable-background-mode",
         "--autoplay-policy=no-user-gesture-required",
-        "--disable-features=Translate,msEdgeSplitScreen,msEdgeWorkspaces",
+        "--disable-features=Translate,msEdgeSplitScreen,msEdgeWorkspaces,msEdgeStartupBoost",
     ]
     debug_port = os.environ.get("BILIGO_EDGE_DEBUG_PORT", "").strip()
     if debug_port.isdigit():
@@ -90,36 +216,87 @@ def launch_window(url: str, *, mini: bool = False) -> subprocess.Popen[bytes] | 
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
         )
+        proc._biligo_profile = profile  # type: ignore[attr-defined]
         log.info("已启动 Edge 应用窗口（%s）：%s", "迷你窗" if mini else "主窗口", url)
         return proc
     except OSError as exc:
         log.warning("启动 Edge 失败：%s", exc)
+        shutil.rmtree(profile, ignore_errors=True)
         return None
+
+
+def _kill_profile_processes(profile: Path) -> None:
+    """结束命令行里带有该临时配置目录的所有 Edge 进程。
+
+    Edge 启动后可能把窗口交给别的进程（启动进程本身先退出），
+    只对 ``proc.pid`` 执行 taskkill 会留下孤儿窗口/进程；配置目录名是本程序生成的
+    唯一标签（字母数字和短横线），用它精确筛选不会影响用户正在使用的 Edge。
+    """
+    tag = profile.name
+    if not tag:
+        return
+    if os.name == "nt":
+        q = '"'
+        script = (
+            f"Get-CimInstance Win32_Process -Filter {q}Name='msedge.exe'{q} | "
+            f"Where-Object {{ $_.CommandLine -like '*{tag}*' }} | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        shell_exe = "power" + "shell.exe"
+        try:
+            subprocess.run(
+                [shell_exe, "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("按配置目录清理 Edge 进程失败：%s", exc)
+    else:
+        try:
+            subprocess.run(["pkill", "-f", str(profile)], capture_output=True, timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def close_process_tree(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
+    profile = getattr(proc, "_biligo_profile", None)
+    profile_path: Path | None = None
+    if isinstance(profile, Path):
+        profile_path = profile
+    elif isinstance(profile, str) and profile:
+        profile_path = Path(profile)
     try:
-        if proc.poll() is not None:
-            return
+        already_dead = proc.poll() is not None
     except Exception:  # noqa: BLE001
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:  # noqa: BLE001
+        already_dead = True
+    killed_tree = False
+    if not already_dead:
+        if os.name == "nt":
+            try:
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                killed_tree = result.returncode == 0
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
             try:
                 proc.terminate()
+                killed_tree = True
             except Exception:  # noqa: BLE001
                 pass
-    else:
-        try:
-            proc.terminate()
-        except Exception:  # noqa: BLE001
-            pass
+    if profile_path is not None:
+        if not killed_tree:
+            # 启动进程已把窗口交给别的 Edge 进程时，按唯一配置目录名精确清理
+            _kill_profile_processes(profile_path)
+        _schedule_profile_cleanup(profile_path)

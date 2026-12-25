@@ -3,7 +3,7 @@
 > BILIBILI_SEND 重构升级：从“发弹幕小工具”进化为直播全链路桌面工作台。
 > **零第三方 Python 运行库**，仅内置 ffmpeg；界面由系统自带 Edge 应用窗口渲染。
 
-当前版本：**v4.0.0** · 更新说明见 [`docs/release-v4.0.0.md`](docs/release-v4.0.0.md)
+当前版本：**v4.0.1** · 更新说明见 [`docs/release-v4.0.1.md`](docs/release-v4.0.1.md)（v4.0.0 大版本说明：[`docs/release-v4.0.0.md`](docs/release-v4.0.0.md)）
 
 ---
 
@@ -28,7 +28,7 @@ v4.0.0 增加了录播、弹幕工坊、视频下载、订阅追更、OBS 叠加
 
 ## 下载与运行
 
-发布页下载 `BiliGo_v4.0.0_win64.zip`：**https://github.com/StayAlivez/BILIBILI_SEND_PY/releases**
+发布页下载 `BiliGo_v4.0.1_win64.zip`：**https://github.com/StayAlivez/BILIBILI_SEND_PY/releases**
 
 1. 解压到任意位置（支持中文和空格路径）；
 2. 双击 `BiliGo.exe`，自动启动本地服务（默认 `127.0.0.1:17310`，被占用时自动顺延）并打开应用窗口；
@@ -137,11 +137,11 @@ runtime\python.exe -m unittest discover -s tests
 
 # 4. 打包免安装目录与发布 zip
 runtime\python.exe tools/build_exe.py
-# 输出 dist\BiliGo\BiliGo.exe 与 dist\BiliGo_v4.0.0_win64.zip
+# 输出 dist\BiliGo\BiliGo.exe 与 dist\BiliGo_v4.0.1_win64.zip
 
 # 5. 发布 GitHub Release（需要 GitHub 凭据）
 py -3.15 tools\publish_release.py --tag v4.0.0 ^
-  --asset dist\BiliGo_v4.0.0_win64.zip --notes docs\release-v4.0.0.md --proxy http://127.0.0.1:7897
+  --asset dist\BiliGo_v4.0.1_win64.zip --notes docs\release-v4.0.1.md --proxy http://127.0.0.1:7897
 ```
 
 说明：

@@ -13,7 +13,9 @@ import logging
 import os
 import queue
 import sys
+import threading
 import time
+import uuid
 import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -114,25 +116,79 @@ def run_cli() -> int:
     return 1 if runner.last_error else 0
 
 
+def _wait_until(check, timeout: float, proc=None) -> bool:
+    """在超时前轮询 check()；proc 退出时提前结束。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if check():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if proc is not None and proc.poll() is not None:
+                return bool(check())
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.25)
+    try:
+        return bool(check())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def run_web(args: argparse.Namespace) -> int:
     from biligo import __version__
     from biligo.controller import AppController
-    from biligo.launcher import close_process_tree, launch_window
+    from biligo.launcher import cleanup_stale_profiles, close_process_tree, launch_window
     from biligo.server import AppServer
 
+    # 上次实例遗留的 Edge 临时配置目录在后台回收，不阻塞启动
+    threading.Thread(target=cleanup_stale_profiles, name="stale-profile-cleanup", daemon=True).start()
     controller = AppController()
     controller.start_services()
     window_procs: list = []
     web_only = bool(args.web_only) or os.environ.get("BILIGO_NO_BROWSER") == "1"
 
     def open_mini() -> bool:
-        if not server_ref.get("server"):
+        server = server_ref.get("server")
+        if server is None:
             return False
-        proc = launch_window(f"{server_ref['server'].url}/?mini=1", mini=True)
-        if proc is not None:
-            window_procs.append(proc)
-            return True
-        return False
+        token = uuid.uuid4().hex[:10]
+        mini_url = f"{server.url}/?mini=1&w={token}"
+        proc = launch_window(mini_url, mini=True)
+        if proc is None:
+            log.warning("无法启动迷你窗口（未找到浏览器），改用默认浏览器打开")
+            try:
+                webbrowser.open(mini_url)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        window_procs.append(proc)
+
+        def watch(proc, token: str) -> None:
+            if _wait_until(lambda: server.mini_token_seen(token), 11.0, proc):
+                return
+            log.warning("迷你窗口未在预期时间内加载页面，使用全新配置目录重试…")
+            close_process_tree(proc)
+            if proc in window_procs:
+                window_procs.remove(proc)
+            retry = launch_window(mini_url, mini=True)
+            if retry is not None:
+                window_procs.append(retry)
+                if _wait_until(lambda: server.mini_token_seen(token), 11.0, retry):
+                    return
+                log.warning("迷你窗口重试仍未加载，改用默认浏览器打开")
+                close_process_tree(retry)
+                if retry in window_procs:
+                    window_procs.remove(retry)
+            try:
+                webbrowser.open(mini_url)
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=watch, args=(proc, token), name="mini-watch", daemon=True).start()
+        return True
 
     server_ref: dict = {}
     auto_exit = not web_only
@@ -159,17 +215,42 @@ def run_web(args: argparse.Namespace) -> int:
     log.info("BiliGo %s 已启动：%s（Python %s）", __version__, url, sys.version.split()[0])
     print(f"BiliGo {__version__} 已启动：{url}", flush=True)
 
-    main_proc = None
-    if not web_only:
-        main_proc = launch_window(url, mini=False)
-        if main_proc is not None:
-            window_procs.append(main_proc)
-        else:
+    def open_main() -> None:
+        proc = launch_window(url, mini=False)
+        if proc is None:
             log.warning("未找到可用的 Edge / Chromium，已回退到默认浏览器")
             try:
                 webbrowser.open(url)
             except Exception:  # noqa: BLE001
                 pass
+            return
+        window_procs.append(proc)
+
+        def watch(proc) -> None:
+            if _wait_until(lambda: server.has_client, 12.0, proc):
+                return
+            log.warning("主窗口未在预期时间内加载页面，使用全新配置目录重新打开…")
+            close_process_tree(proc)
+            if proc in window_procs:
+                window_procs.remove(proc)
+            retry = launch_window(url, mini=False)
+            if retry is not None:
+                window_procs.append(retry)
+                if _wait_until(lambda: server.has_client, 12.0, retry):
+                    return
+                log.warning("重新打开主窗口仍未加载，改用默认浏览器打开：%s", url)
+                close_process_tree(retry)
+                if retry in window_procs:
+                    window_procs.remove(retry)
+            try:
+                webbrowser.open(url)
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=watch, args=(proc,), name="main-watch", daemon=True).start()
+
+    if not web_only:
+        open_main()
 
     try:
         server.wait()
@@ -177,13 +258,17 @@ def run_web(args: argparse.Namespace) -> int:
         log.info("收到中断信号，正在退出…")
     finally:
         log.info("正在关闭 BiliGo…")
+        started = time.time()
         server.close()
-        for proc in window_procs:
+        log.info("本地服务已停止（%.2fs）", time.time() - started)
+        for proc in list(window_procs):
             close_process_tree(proc)
+        log.info("窗口进程已清理（%.2fs）", time.time() - started)
         try:
             controller.shutdown()
         except Exception:  # noqa: BLE001
             log.exception("关闭核心服务异常")
+        log.info("BiliGo 已退出（%.2fs）", time.time() - started)
     return 0
 
 

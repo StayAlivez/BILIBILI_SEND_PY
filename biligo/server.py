@@ -13,6 +13,8 @@ import logging
 import mimetypes
 import os
 import string
+import subprocess
+import sys
 import time as _time_mod
 import queue
 import re
@@ -35,6 +37,24 @@ from .messages import parse_message_dicts
 from .workshop import analyze_rows
 
 log = logging.getLogger(__name__)
+
+
+def open_path_with_system(path: Path) -> None:
+    """用系统文件管理器打开目录，或在资源管理器中定位文件。
+
+    注意：Windows 上 ``os.startfile(dir)`` 在普通用户/部分系统策略下会抛
+    ``[WinError 5] 拒绝访问``；改用 ``explorer.exe <dir>`` 可稳定打开。
+    """
+    if os.name == "nt":
+        if path.is_dir():
+            subprocess.Popen(["explorer.exe", str(path)])
+        else:
+            subprocess.Popen(["explorer.exe", "/select,", str(path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAX_BODY_BYTES = 20 * 1024 * 1024
@@ -463,6 +483,8 @@ class AppServer:
         self._started_at = time.time()
         self._last_heartbeat = time.time()
         self._had_client = False
+        self._mini_beats = 0
+        self._mini_tokens: set[str] = set()
         self._stopped = False
         self._prev_notify = getattr(controller, "_notify", None)
         controller._notify = self._on_controller_notify
@@ -521,6 +543,18 @@ class AppServer:
     @property
     def stop_requested(self) -> bool:
         return self._stop_event.is_set()
+
+    @property
+    def has_client(self) -> bool:
+        """前端是否已经真正连上（完成过页面启动的 ping / SSE）。"""
+        return bool(self._had_client)
+
+    @property
+    def mini_beats(self) -> int:
+        return int(self._mini_beats)
+
+    def mini_token_seen(self, token: str) -> bool:
+        return token in self._mini_tokens
 
     def close(self) -> None:
         if self._stopped:
@@ -594,7 +628,7 @@ class AppServer:
                     log.info("前端窗口已关闭或无心跳，自动退出")
                     self.request_stop()
                     break
-                if not self._had_client and now - self._started_at > 120.0:
+                if not self._had_client and now - self._started_at > 60.0:
                     log.warning("等待前端连接超时，自动退出")
                     self.request_stop()
                     break
@@ -733,6 +767,11 @@ class AppServer:
         if method in ("GET", "POST") and path == "/api/ping":
             self._had_client = True
             self._last_heartbeat = time.time()
+            if q1("mini") == "1":
+                self._mini_beats += 1
+                token = q1("w").strip()[:32]
+                if token:
+                    self._mini_tokens.add(token)
             return ok({"now": time.time()})
         if method == "GET" and path == "/api/logs/download":
             log_path = APP_DIR / "logs" / "biligo.log"
@@ -764,35 +803,57 @@ class AppServer:
             }
             target_path: Path | None = None
             if explicit:
-                candidate = Path(explicit)
+                candidate = Path(explicit).expanduser()
                 if not candidate.is_absolute():
                     return fail("路径必须是绝对路径")
                 target_path = candidate
+                if not target_path.exists():
+                    # 文件被移动/删除时退回打开所在目录，而不是直接报错
+                    parent = target_path.parent
+                    if parent.exists() and parent.is_dir():
+                        target_path = parent
+                    else:
+                        return fail("目标路径不存在", 404)
             elif target in folder_map:
                 target_path = folder_map[target]
-            if target_path is None or not target_path.exists():
+                try:
+                    target_path.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+            if target_path is None:
+                return fail("未知的目录标识", 404)
+            if not target_path.exists():
                 return fail("目标路径不存在", 404)
             try:
-                if target_path.is_file():
-                    os.startfile(str(target_path.parent))  # type: ignore[attr-defined]
-                else:
-                    os.startfile(str(target_path))  # type: ignore[attr-defined]
+                open_path_with_system(target_path)
             except Exception as exc:  # noqa: BLE001
                 return fail(f"打开失败：{exc}", 500)
-            return ok()
+            return ok({"path": str(target_path)})
 
         # ---- 任务
         if method == "POST" and path == "/api/tasks":
             action = str(body.get("action") or "")
             task_id = str(body.get("task_id") or "")
             if action == "add":
-                task = controller.add_task(None)
-                return ok({"task_id": task.id})
+                try:
+                    task = controller.add_task(
+                        None,
+                        name=str(body.get("name") or ""),
+                        room_id=body.get("room_id"),
+                        cookie=str(body.get("cookie") or ""),
+                        account_id=str(body.get("account_id") or ""),
+                    )
+                except ValueError as exc:
+                    return fail(str(exc))
+                return ok({"task_id": task.id, "task": self._task_public(task)})
             if action == "duplicate":
-                task = controller.copy_task(task_id or controller.cfg.active_task_id)
+                source_id = task_id or controller.cfg.active_task_id
+                if controller.task(source_id) is None:
+                    return fail("任务不存在", 404)
+                task = controller.copy_task(source_id)
                 if task is None:
                     return fail("任务不存在", 404)
-                return ok({"task_id": task.id})
+                return ok({"task_id": task.id, "task": self._task_public(task)})
             if action == "delete":
                 if not controller.delete_task(task_id):
                     return fail("无法删除任务（至少保留一个）")
@@ -867,6 +928,12 @@ class AppServer:
                 if sub == "library/save" and method == "POST":
                     saved = controller.save_library_now(task_id)
                     return ok({"saved": saved})
+            if method == "POST" and sub == "library/clone":
+                path = controller.clone_task_library(task_id)
+                if path is None:
+                    return fail("创建独立消息库失败，请检查目录权限", 500)
+                task = controller.task(task_id)
+                return ok({"path": str(path), "task": self._task_public(task) if task else None})
             if method == "GET" and sub == "library":
                 state = controller.library_state(task_id)
                 items = []
@@ -1056,20 +1123,34 @@ class AppServer:
             kind = q1("kind", "")
             if not raw_path or raw_path == "__roots__":
                 roots = []
+                seen_roots: set[str] = set()
+
+                def add_root(label: str, folder: Path) -> None:
+                    try:
+                        if folder.exists() and folder.is_dir():
+                            text = str(folder)
+                            if text not in seen_roots:
+                                seen_roots.add(text)
+                                roots.append({"name": label, "path": text})
+                    except OSError:
+                        return
+
                 if os.name == "nt":
                     for letter in string.ascii_uppercase:
                         drive = Path(f"{letter}:\\")
                         try:
                             if drive.exists():
-                                roots.append({"name": f"{letter}: 盘", "path": str(drive)})
+                                add_root(f"{letter}: 盘", drive)
                         except OSError:
                             continue
-                for label, folder in (("应用目录", APP_DIR), ("下载目录", DOWNLOAD_DIR), ("桌面", Path.home() / "Desktop"), ("文档", Path.home() / "Documents")):
-                    try:
-                        if folder.exists():
-                            roots.append({"name": label, "path": str(folder)})
-                    except OSError:
-                        continue
+                home = Path.home()
+                add_root("用户目录", home)
+                add_root("桌面", home / "Desktop")
+                add_root("文档", home / "Documents")
+                add_root("下载", home / "Downloads")
+                add_root("应用目录", APP_DIR)
+                add_root("下载目录", DOWNLOAD_DIR)
+                add_root("录播目录", controller.cfg.recordings_path)
                 return ok({"path": "", "parent": None, "roots": roots, "dirs": [], "files": []})
             target = Path(raw_path).expanduser()
             try:
@@ -1084,12 +1165,19 @@ class AppServer:
             files: list[dict[str, Any]] = []
             try:
                 children = sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
+            except PermissionError:
+                return fail("没有权限访问该目录（Windows 拒绝访问），请换一个目录或直接输入可访问的路径", 403)
             except OSError as exc:
-                return fail(f"无法读取目录：{exc}")
+                return fail(f"无法读取目录：{exc}", 400)
             for child in children[:400]:
                 try:
                     if child.is_dir():
-                        if child.name.startswith(".") or child.name in ("$RECYCLE.BIN", "System Volume Information"):
+                        if child.name.startswith(".") or child.name in (
+                            "$RECYCLE.BIN",
+                            "System Volume Information",
+                            "Documents and Settings",
+                            "Config.Msi",
+                        ):
                             continue
                         dirs.append({"name": child.name, "path": str(child)})
                     elif child.is_file():

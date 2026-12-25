@@ -23,13 +23,43 @@ log = logging.getLogger(__name__)
 APP_NAME = "BiliGo"
 CONFIG_VERSION = 4
 
-# 项目根目录：源码运行是仓库根目录；冻结成 exe 后是 exe 所在目录（便携数据）
-if getattr(sys, "frozen", False):
-    APP_DIR = Path(sys.executable).resolve().parent
-    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
-else:
-    APP_DIR = Path(__file__).resolve().parent.parent
-    RESOURCE_DIR = APP_DIR
+
+def _writable_folder(folder: Path) -> bool:
+    """判断目录是否可写（非管理员账户或安装在 Program Files 时可能不可写）。"""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / f".biligo-write-test-{os.getpid()}.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_app_dirs() -> tuple[Path, Path]:
+    """返回 (数据目录, 只读资源目录)。
+
+    便携模式优先把配置/日志/下载等数据放在 exe 同目录；
+    如果 exe 目录不可写（例如放在 Program Files、只读盘，或以普通用户运行管理员解压的目录），
+    自动回退到当前用户的 LOCALAPPDATA，避免“非管理员启动空白/写入失败”。
+    """
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        resource_dir = Path(getattr(sys, "_MEIPASS", exe_dir))
+    else:
+        exe_dir = Path(__file__).resolve().parent.parent
+        resource_dir = exe_dir
+    if _writable_folder(exe_dir):
+        return exe_dir, resource_dir
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if not base:
+        home = Path.home()
+        base = str(home / (".local" / "share" if os.name != "nt" else "AppData" / "Local"))
+    return Path(base) / APP_NAME, resource_dir
+
+
+# 项目根目录：源码运行是仓库根目录；冻结成 exe 后优先 exe 所在目录（便携数据），不可写时回退用户目录
+APP_DIR, RESOURCE_DIR = _resolve_app_dirs()
 
 CONFIG_PATH = Path(os.environ.get("BILIGO_CONFIG") or (APP_DIR / "config.json"))
 CACHE_DIR = APP_DIR / "cache"

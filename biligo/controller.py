@@ -50,6 +50,7 @@ from .client import (
 from .config import (
     APP_DIR,
     CONFIG_PATH,
+    DEFAULT_ROOM_ID,
     DOWNLOAD_DIR,
     EXPORT_DIR,
     MAX_COLOR,
@@ -289,6 +290,8 @@ class AppController:
             text = str(value).strip()
             if not text:
                 return None, "消息文件路径不能为空"
+            if not text.lower().endswith(".json"):
+                return None, "消息库文件必须是 .json 文件"
             return store_path(resolve_path(text)), ""
         if key == "novel_path":
             text = str(value).strip()
@@ -360,14 +363,28 @@ class AppController:
         task = self.cfg.task_by_id(task_id)
         if task is None:
             return False, {"_": "任务不存在"}
+        if "room_id" in patch and self._recorder_recording(task_id):
+            return False, {"room_id": "当前任务正在录制，请先停止录制再修改直播间号"}
         errors: dict[str, str] = {}
         applied: list[str] = []
         old_room = task.room_id
+        old_messages_file = task.messages_file
+        room_changed = False
         for key, raw in patch.items():
             value, error = self._validate_field(task, key, raw)
             if error:
                 errors[key] = error
                 continue
+            if key == "messages_file" and value != old_messages_file:
+                # 先确认新文件可读，再保存旧文件未落盘修改，避免切到坏文件或丢编辑
+                try:
+                    load_messages(resolve_path(value))
+                except (MessageFileError, OSError) as exc:
+                    errors[key] = f"无法读取消息库：{exc}"
+                    continue
+                old_state = self._libraries.get(task_id)
+                if old_state is not None and old_state.dirty:
+                    self.save_library_now(task_id)
             setattr(task, key, value)
             applied.append(key)
             if key == "auto_record" and value and not task.monitor:
@@ -377,6 +394,7 @@ class AppController:
                 task.auto_record = False
                 applied.append("auto_record")
             if key == "room_id" and value != old_room:
+                room_changed = True
                 task.room_title = ""
                 task.anchor_name = ""
                 task.room_area = ""
@@ -384,6 +402,10 @@ class AppController:
                 task.room_online = 0
             if key == "messages_file":
                 self._libraries.pop(task_id, None)
+        if room_changed:
+            self._on_room_changed(task)
+            applied.extend(["room_title", "anchor_name", "room_area", "room_live_status", "room_online"])
+            applied = list(dict.fromkeys(applied))
         if applied:
             if "room_id" in applied or "cookie" in applied:
                 self._dm_cache = {
@@ -398,6 +420,27 @@ class AppController:
         for field_name, message in errors.items():
             self.notify("validation_error", task_id=task_id, field=field_name, message=message)
         return not errors, errors
+
+    def _recorder_recording(self, task_id: str) -> bool:
+        try:
+            return self.recorder.active_for_task(task_id) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_room_changed(self, task: TaskConfig) -> None:
+        """任务切换直播间后的联动清理：停止在跑任务、重建弹幕连接与缓存。"""
+        task_id = task.id
+        if self.is_running(task_id):
+            self.stop_task(task_id)
+            self.notify("toast", level="warning", message="直播间号已修改，发送任务已自动停止，请重新启动")
+        if self.history_task_id == task_id:
+            self._stop_history_worker(quiet=True)
+            self.history_items = []
+            self._history_keys = set()
+            self.history_status = "直播间号已修改，打开工作台会自动重新连接实时弹幕。"
+            self.notify("history_changed")
+        self._emoticons.pop(task_id, None)
+        self._dm_cache = {k: v for k, v in self._dm_cache.items() if k[0] != task_id}
 
     def set_active_cookie(self, task_id: str, raw: str, verify: bool = True) -> None:
         self.set_cookie(task_id, raw, verify=verify)
@@ -793,34 +836,129 @@ class AppController:
         self.downloader.start_scheduler()
 
     # ------------------------------------------------------------------ 任务增删
-    def add_task(self, duplicate_id: str | None = None) -> TaskConfig:
+    def _messages_dir(self) -> Path:
+        base = self.config_path.parent if self.config_path else APP_DIR
+        folder = base / "messages"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _new_library_path(self, task_id: str, prefix: str = "task") -> Path:
+        folder = self._messages_dir()
+        index = 1
+        while True:
+            suffix = "" if index == 1 else f"-{index}"
+            candidate = folder / f"{prefix}-{task_id}{suffix}.json"
+            if not candidate.exists():
+                return candidate
+            index += 1
+
+    def _seed_library(self, task: TaskConfig, items: list[MessageItem], target: Path | None = None) -> Path:
+        """为任务写入一份独立消息库文件（失败时退回默认消息库路径）。"""
+        path = target or self._new_library_path(task.id)
+        try:
+            save_messages(path, items)
+            task.messages_file = store_path(path)
+        except OSError as exc:
+            log.warning("创建独立消息库失败（%s），改用默认消息库：%s", path, exc)
+            task.messages_file = "messages/weighted.json"
+            path = resolve_path(task.messages_file)
+        return path
+
+    def _library_items_source(self, task_id: str | None) -> list[MessageItem]:
+        if not task_id:
+            return []
+        try:
+            state = self.library_state(task_id)
+            return list(state.items) if not state.error else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def add_task(
+        self,
+        duplicate_id: str | None = None,
+        *,
+        name: str | None = None,
+        room_id: Any = None,
+        cookie: str | None = None,
+        account_id: str = "",
+        messages_file: str | None = None,
+    ) -> TaskConfig:
+        """新建或复制任务。
+
+        * 新建任务不再复制当前任务的房间号、Cookie 和消息库（除非显式传入）；
+        * 默认给新任务创建一份独立消息库文件（从当前任务或默认消息库复制内容），避免多任务共用同一文件；
+        * 复制任务同样生成独立消息库副本，并保留来源任务的账号绑定等设置。
+        """
         source = self.cfg.task_by_id(duplicate_id) if duplicate_id else None
+        account = self.cfg.account_by_id(account_id) if account_id else None
+        if duplicate_id and source is None:
+            raise ValueError("要复制的任务不存在")
+
         if source is not None:
             task = source.copy()
             task.id = new_task_id()
-            task.name = f"{source.display_name} 副本"
+            task.name = (name or f"{source.display_name} 副本").strip() or f"{source.display_name} 副本"
+            if room_id is not None:
+                value, error = self._validate_field(task, "room_id", room_id)
+                if error:
+                    raise ValueError(error)
+                if value != source.room_id:
+                    task.room_id = value
             task.room_title = ""
             task.anchor_name = ""
             task.room_area = ""
             task.room_live_status = 0
             task.room_online = 0
+            if account is not None:
+                task.account_id = account.id
+                task.cookie = account.cookie
+            elif cookie is not None:
+                task.cookie = cookie.strip()
+                task.account_id = ""
+            seed_items = self._library_items_source(source.id)
         else:
-            current = self.active_task()
-            task = TaskConfig(
-                id=new_task_id(),
-                name=f"直播间 {current.room_id}",
-                room_id=current.room_id,
-                cookie=current.cookie,
-                interval_seconds=current.interval_seconds,
-                color=current.color,
-                fontsize=current.fontsize,
-                danmaku_mode=1,
-                source=SOURCE_POOL,
-                messages_file=current.messages_file,
+            task = TaskConfig(id=new_task_id())
+            if room_id is None or str(room_id).strip() == "":
+                task.room_id = DEFAULT_ROOM_ID
+            else:
+                value, error = self._validate_field(task, "room_id", room_id)
+                if error:
+                    raise ValueError(error)
+                task.room_id = int(value)
+            task.name = (name or "").strip() or f"直播间 {task.room_id}"
+            if account is not None:
+                task.account_id = account.id
+                task.cookie = account.cookie
+            elif cookie:
+                task.cookie = cookie.strip()
+            seed_items = (
+                self._library_items_source(self.cfg.active_task_id)
+                if messages_file is None
+                else []
             )
+
+        if messages_file:
+            text = str(messages_file).strip()
+            if not text.lower().endswith(".json"):
+                raise ValueError("消息库文件必须是 .json 文件")
+            task.messages_file = store_path(resolve_path(text))
+        else:
+            self._seed_library(task, seed_items)
+
         self.cfg.tasks.append(task)
         self.cfg.active_task_id = task.id
-        if source is not None and source.cookie == task.cookie and source.id in self.cookie_states:
+        if task.account_id and account is not None:
+            acc_state = self.account_states.get(account.id) or local_cookie_state(account.cookie)
+            self.cookie_states[task.id] = CookieState(
+                state=acc_state.state,
+                message=acc_state.message,
+                uid=acc_state.uid,
+                uname=acc_state.uname,
+                checked_at=acc_state.checked_at,
+                warnings=list(acc_state.warnings),
+                fingerprint=acc_state.fingerprint,
+            )
+        elif source is not None and source.cookie == task.cookie and source.id in self.cookie_states:
             source_state = self.cookie_states[source.id]
             self.cookie_states[task.id] = CookieState(
                 state=source_state.state,
@@ -833,17 +971,47 @@ class AppController:
             )
         else:
             self.cookie_states[task.id] = local_cookie_state(task.cookie)
+        self._libraries.pop(task.id, None)
         self.notify("tasks_changed")
         self.notify("task_selected", task_id=task.id)
         self.schedule_save()
         self.save_now()
-        log.info("新建任务：%s", task.display_name)
+        log.info("新建任务：%s（房间 %s，消息库 %s）", task.display_name, task.room_id, task.messages_file)
         return task
 
     def copy_task(self, task_id: str) -> TaskConfig | None:
         if self.cfg.task_by_id(task_id) is None:
             return None
         return self.add_task(duplicate_id=task_id)
+
+    def clone_task_library(self, task_id: str) -> Path | None:
+        """把任务当前消息库复制成一个独立文件，并把该任务切换到新文件。"""
+        task = self.cfg.task_by_id(task_id)
+        if task is None:
+            return None
+        state = self.library_state(task_id)
+        items = list(state.items) if not state.error else []
+        folder = self._messages_dir()
+        index = 1
+        while True:
+            suffix = "" if index == 1 else f"-{index}"
+            target = folder / f"library-{task_id}{suffix}.json"
+            if not target.exists():
+                break
+            index += 1
+        try:
+            save_messages(target, items)
+        except OSError as exc:
+            log.warning("创建消息库副本失败：%s", exc)
+            return None
+        task.messages_file = store_path(target)
+        self._libraries.pop(task_id, None)
+        self.load_library(task_id, force=True)
+        self.notify("task_changed", task_id=task_id, fields=["messages_file"])
+        self.notify("library_changed", task_id=task_id)
+        self.schedule_save()
+        log.info("任务「%s」已创建独立消息库：%s", task.display_name, task.messages_file)
+        return target
 
     def delete_task(self, task_id: str) -> bool:
         task = self.cfg.task_by_id(task_id)

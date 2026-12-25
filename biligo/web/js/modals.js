@@ -245,7 +245,10 @@ export function openFilePicker(app, options = {}) {
       className: 'fs-modal',
       body: `
         <div class="fs-roots" id="fsRoots"></div>
-        <div class="fs-path" id="fsPath">正在读取…</div>
+        <div class="fs-path-row">
+          <input class="input sm mono grow" id="fsPathInput" placeholder="输入或粘贴文件夹路径，回车跳转…" autocomplete="off" spellcheck="false" />
+          <button class="btn ghost sm" id="fsGo">${icon('chevron-right')} 前往</button>
+        </div>
         <div class="fs-list" id="fsList"></div>
         <div class="fs-foot">
           <button class="btn ghost sm" id="fsUp">${icon('chevron-left')} 上一级</button>
@@ -263,7 +266,8 @@ export function openFilePicker(app, options = {}) {
     });
     const el = modal.el;
     const rootsEl = el.querySelector('#fsRoots');
-    const pathEl = el.querySelector('#fsPath');
+    const pathInput = el.querySelector('#fsPathInput');
+    const goBtn = el.querySelector('#fsGo');
     const listEl = el.querySelector('#fsList');
     const chosenEl = el.querySelector('#fsChosen');
     const pickBtn = el.querySelector('#fsPick');
@@ -284,7 +288,7 @@ export function openFilePicker(app, options = {}) {
         const res = await api(`/api/fs/list?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}`);
         currentPath = res.path || '';
         parentPath = res.parent || null;
-        pathEl.textContent = currentPath || '选择磁盘或快捷目录';
+        pathInput.value = currentPath;
         upBtn.disabled = !currentPath;
         if ((res.roots || []).length) {
           rootsEl.innerHTML = res.roots.map((root) => `<button class="fs-root-chip" data-root="${esc(root.path)}">${esc(root.name)}</button>`).join('');
@@ -301,14 +305,31 @@ export function openFilePicker(app, options = {}) {
         listEl.innerHTML = rows.join('') || '<div class="empty-mini">此目录没有可选文件</div>';
         setChosen('');
       } catch (err) {
-        listEl.innerHTML = `<div class="empty-mini">${esc(err.message)}</div>`;
-        toast(err.message, 'error');
+        if (!rootsEl.childElementCount) {
+          rootsEl.innerHTML = '<button class="fs-root-chip" data-root="__roots__">磁盘 / 快捷目录</button>';
+        }
+        listEl.innerHTML = `<div class="empty-mini">${esc(err.message)}<br/><br/>可以点击上方快捷目录，或在路径框输入其它文件夹后回车。</div>`;
       }
     };
 
     rootsEl.addEventListener('click', (event) => {
       const btn = event.target.closest('[data-root]');
       if (btn) load(btn.dataset.root === '__roots__' ? '' : btn.dataset.root);
+    });
+    const goTypedPath = () => {
+      const typed = (pathInput.value || '').trim();
+      if (!typed) {
+        load('');
+        return;
+      }
+      load(typed);
+    };
+    goBtn.addEventListener('click', goTypedPath);
+    pathInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        goTypedPath();
+      }
     });
     listEl.addEventListener('click', (event) => {
       const dir = event.target.closest('[data-dir]');
@@ -484,6 +505,97 @@ function emptyBlock(ic, title, sub) {
 }
 
 // ============================================================================
+// 新建任务弹窗
+// ============================================================================
+export function openNewTaskModal(app) {
+  const active = app.task ? app.task() : (app.active || app.tasks[0] || null);
+  const accounts = app.accounts || [];
+  const modal = openModal({
+    title: '新建任务',
+    subtitle: '填写直播间号创建独立任务；不会复制模板房间号，也不会与其它任务共用消息库',
+    size: 'md',
+    className: 'new-task-modal',
+    body: `
+      <div class="stack">
+        <div class="field">
+          <label class="field-label">任务名称 <span class="field-hint">（可留空，默认用直播间号命名）</span></label>
+          <input class="input" id="newTaskName" maxlength="40" placeholder="例如：猫雷直播间" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label class="field-label">直播间号 <span class="field-hint">必填，支持短号或长号</span></label>
+          <input class="input" id="newTaskRoom" type="number" min="1" step="1" inputmode="numeric" placeholder="输入 B 站直播间号，如 22676119" autocomplete="off" />
+          <div class="field-error" id="newTaskError"></div>
+        </div>
+        <div class="field">
+          <label class="field-label">账号 / Cookie</label>
+          <select class="select" id="newTaskAccount">
+            <option value="">暂不绑定（稍后在任务里粘贴 Cookie 或扫码登录）</option>
+            ${active?.cookie ? `<option value="copy">复制当前任务「${esc(active.name || active.room_id)}」的 Cookie</option>` : ''}
+            ${accounts.map((acc) => `<option value="acc:${esc(acc.id)}">账号库：${esc(acc.display_name || acc.name || '未命名账号')}${acc.cookie ? '' : '（未填写 Cookie）'}</option>`).join('')}
+          </select>
+          <span class="field-hint">Cookie 属于账号而非任务；同一个账号可以给多个任务使用，也可以为每个任务单独扫码。</span>
+        </div>
+        <div class="hint-box">${icon('info')}<span>新任务会自动创建一份<b>独立消息库</b>（复制当前任务的消息内容），不会与其它任务共用文件；创建后可继续在「消息库」页切换或修改。</span></div>
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:4px">
+          <button class="btn ghost" id="newTaskCancel">取消</button>
+          <button class="btn primary" id="newTaskSubmit">${icon('plus')} 创建任务</button>
+        </div>
+      </div>`,
+  });
+  const el = modal.el;
+  const nameInput = el.querySelector('#newTaskName');
+  const roomInput = el.querySelector('#newTaskRoom');
+  const accountSelect = el.querySelector('#newTaskAccount');
+  const errorEl = el.querySelector('#newTaskError');
+  const submitBtn = el.querySelector('#newTaskSubmit');
+  const showError = (msg) => {
+    errorEl.textContent = msg || '';
+    errorEl.classList.toggle('show', !!msg);
+    roomInput.classList.toggle('invalid', !!msg);
+  };
+  el.querySelector('#newTaskCancel').addEventListener('click', () => modal.close());
+  let submitting = false;
+  const submit = async () => {
+    if (submitting) return;
+    const roomRaw = String(roomInput.value || '').trim();
+    const room = Number(roomRaw);
+    if (!roomRaw || !Number.isFinite(room) || !Number.isInteger(room) || room <= 0) {
+      showError('请输入有效的正整数直播间号');
+      roomInput.focus();
+      return;
+    }
+    showError('');
+    submitting = true;
+    submitBtn.disabled = true;
+    try {
+      const body = { action: 'add', name: nameInput.value.trim(), room_id: room };
+      const acc = accountSelect.value || '';
+      if (acc === 'copy' && active?.cookie) body.cookie = active.cookie;
+      else if (acc.startsWith('acc:')) body.account_id = acc.slice(4);
+      await api('/api/tasks', { method: 'POST', body });
+      modal.close();
+      toast('任务已创建，已生成独立消息库', 'success', 2000);
+      await app.refresh(true);
+      if (app.page !== 'send') await app.go('send');
+    } catch (err) {
+      showError((err.errors && err.errors.room_id) || err.message || '创建任务失败');
+      submitting = false;
+      submitBtn.disabled = false;
+    }
+  };
+  submitBtn.addEventListener('click', submit);
+  for (const input of [nameInput, roomInput]) {
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        submit();
+      }
+    });
+  }
+  setTimeout(() => nameInput.focus(), 60);
+}
+
+// ============================================================================
 // 命令面板
 // ============================================================================
 export function openCommandPalette(app) {
@@ -491,6 +603,7 @@ export function openCommandPalette(app) {
   if (root.childElementCount) return;
   const pages = app.pagesMeta || [];
   const actions = [
+    { group: '动作', icon: 'plus', label: '新建任务…', sub: '填写直播间号创建独立任务', run: () => openNewTaskModal(app) },
     { group: '动作', icon: 'play', label: '启动 / 停止当前任务', sub: '发送控制', run: () => app.toggleRun() },
     { group: '动作', icon: 'live', label: '检测当前直播间与权限', sub: '刷新房间 / 登录态 / 权限', run: () => app.detect() },
     { group: '动作', icon: 'record', label: '开始 / 停止当前直播录制', sub: '录播', run: () => app.toggleRecord() },
