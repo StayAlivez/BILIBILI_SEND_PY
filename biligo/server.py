@@ -204,6 +204,16 @@ class AppRequestHandler(_SilentRequestHandler):
         if path == "/api/events":
             self._handle_events(app, head=(method == "HEAD"))
             return
+        if path == "/api/ping":
+            # 心跳不参与全局 API 锁：即使其它接口正在做慢操作，本地服务也必须能立刻确认页面存活。
+            # 注意先读完 POST 请求体，否则 keep-alive 连接上的下一个请求会被残留的 "{}" 污染。
+            if method == "POST":
+                try:
+                    self._read_body()
+                except ValueError:
+                    pass
+            self._handle_ping(app, query, head=(method == "HEAD"))
+            return
         if path.startswith("/api/hls/"):
             self._handle_hls(app, path, query)
             return
@@ -261,6 +271,19 @@ class AppRequestHandler(_SilentRequestHandler):
         else:
             self._json({"ok": False, "error": "未知响应类型"}, 500)
 
+    def _handle_ping(self, app: "AppServer", query: dict[str, list[str]], head: bool = False) -> None:
+        was_connected = app._had_client
+        app._had_client = True
+        app._last_heartbeat = time.time()
+        if (query.get("mini") or [""])[0] == "1":
+            app._mini_beats += 1
+            token = ((query.get("w") or [""])[0]).strip()[:32]
+            if token:
+                app._mini_tokens.add(token)
+        if not was_connected:
+            log.info("前端页面已连接（心跳）")
+        self._json({"ok": True, "now": time.time()}, head=head)
+
     # ---------------------------------------------------------------- 静态
     def _handle_static(self, app: "AppServer", relative: str, head: bool = False) -> None:
         relative = relative.lstrip("/")
@@ -316,7 +339,7 @@ class AppRequestHandler(_SilentRequestHandler):
             self.wfile.flush()
             while not app.stop_requested:
                 try:
-                    event, payload = client_queue.get(timeout=12.0)
+                    event, payload = client_queue.get(timeout=4.0)
                 except queue.Empty:
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
@@ -483,6 +506,7 @@ class AppServer:
         self._started_at = time.time()
         self._last_heartbeat = time.time()
         self._had_client = False
+        self._last_sse_empty = 0.0
         self._mini_beats = 0
         self._mini_tokens: set[str] = set()
         self._stopped = False
@@ -598,13 +622,22 @@ class AppServer:
     def register_sse(self, client_queue: "queue.Queue[tuple[str, dict[str, Any]]]") -> None:
         with self._sse_lock:
             self._sse_clients.append(client_queue)
+        was_connected = self._had_client
         self._had_client = True
         self._last_heartbeat = time.time()
+        if not was_connected:
+            log.info("前端页面已连接（SSE）")
 
     def unregister_sse(self, client_queue: "queue.Queue[tuple[str, dict[str, Any]]]") -> None:
         with self._sse_lock:
             if client_queue in self._sse_clients:
                 self._sse_clients.remove(client_queue)
+            if not self._sse_clients:
+                self._last_sse_empty = time.time()
+
+    def _has_sse_clients(self) -> bool:
+        with self._sse_lock:
+            return bool(self._sse_clients)
 
     def add_log(self, payload: dict[str, Any]) -> None:
         with self._logs_lock:
@@ -624,11 +657,20 @@ class AppServer:
                 log.exception("事件泵异常")
             if self.auto_exit:
                 now = time.time()
-                if self._had_client and now - self._last_heartbeat > 14.0:
-                    log.info("前端窗口已关闭或无心跳，自动退出")
-                    self.request_stop()
-                    break
-                if not self._had_client and now - self._started_at > 60.0:
+                if self._had_client:
+                    # 浏览器后台标签/最小化时定时器会被节流，心跳超时放宽到 150 秒；
+                    # 页面关闭时 SSE 连接会断开（最多 4 秒发现），此时 30 秒无心跳即可安全退出。
+                    if now - self._last_heartbeat > 150.0:
+                        log.info("前端窗口长时间无心跳，自动退出")
+                        self.request_stop()
+                        break
+                    if (not self._has_sse_clients()
+                            and now - self._last_sse_empty > 30.0
+                            and now - self._last_heartbeat > 30.0):
+                        log.info("前端窗口已关闭，自动退出")
+                        self.request_stop()
+                        break
+                elif now - self._started_at > 150.0:
                     log.warning("等待前端连接超时，自动退出")
                     self.request_stop()
                     break
@@ -764,15 +806,6 @@ class AppServer:
         # ---- 基础
         if method == "GET" and path in ("/api/bootstrap", "/api/state"):
             return ok(self.bootstrap())
-        if method in ("GET", "POST") and path == "/api/ping":
-            self._had_client = True
-            self._last_heartbeat = time.time()
-            if q1("mini") == "1":
-                self._mini_beats += 1
-                token = q1("w").strip()[:32]
-                if token:
-                    self._mini_tokens.add(token)
-            return ok({"now": time.time()})
         if method == "GET" and path == "/api/logs/download":
             log_path = APP_DIR / "logs" / "biligo.log"
             if not log_path.exists():

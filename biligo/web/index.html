@@ -5,7 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BiliGo Studio</title>
   <link rel="icon" href="/favicon.ico" />
-  <link rel="stylesheet" href="/static/css/app.css?v=4.0.1" />
+  <link rel="stylesheet" href="/static/css/app.css?v=4.0.2" />
+  <script>
+    // 页面解析阶段立刻上报心跳，配合后端避免误判窗口未打开（即使前端脚本还在加载）
+    (function () {
+      try {
+        var q = new URLSearchParams(location.search);
+        var u = '/api/ping' + (q.has('mini') ? '?mini=1' + (q.get('w') ? '&w=' + encodeURIComponent(q.get('w')) : '') : '');
+        fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {});
+      } catch (e) {}
+    })();
+  </script>
   <script src="/static/vendor/hls.min.js"></script>
   <script src="/static/vendor/qrcode.min.js"></script>
 </head>
@@ -173,6 +183,6 @@
   <div id="paletteRoot"></div>
   <div id="toasts" class="toasts"></div>
 
-  <script type="module" src="/static/js/app.js?v=4.0.1"></script>
+  <script type="module" src="/static/js/app.js?v=4.0.2"></script>
 </body>
 </html>

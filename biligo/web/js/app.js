@@ -98,9 +98,6 @@ async function boot() {
   $('#boot')?.classList.add('done');
   $('#app')?.classList.remove('hidden');
   await renderPage();
-  // 初始加载后再 ping 一次，保证自动退出心跳工作
-  ping();
-  setInterval(ping, 2500);
 }
 
 function renderBootError(message) {
@@ -116,6 +113,11 @@ async function ping() {
     await fetch(`/api/ping${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   } catch {}
 }
+
+// 模块一开始就发送心跳：即使初始化后续步骤较慢或出错，本地服务也能立刻知道页面已加载，
+// 不会误判为“窗口没打开”而重新拉起/退出。
+ping();
+setInterval(ping, 2500);
 
 let lastRefreshError = '';
 
@@ -2219,8 +2221,6 @@ async function initMini() {
   render();
   await load();
   setInterval(load, 1800);
-  ping();
-  setInterval(ping, 2500);
 }
 
 // 把内部方法暴露给弹窗 / 命令面板

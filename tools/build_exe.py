@@ -5,7 +5,7 @@
 
 输出：
     dist/BiliGo/BiliGo.exe                 免安装目录，双击即用（内置 Python / ffmpeg，零第三方运行库）
-    dist/BiliGo_v4.0.1_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
+    dist/BiliGo_v4.0.2_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
 """
 
 from __future__ import annotations
@@ -58,6 +58,19 @@ def main() -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     BUILD = ROOT / ".build" / f"pyinstaller-{stamp}"
     BUILD.mkdir(parents=True, exist_ok=True)
+    # 打包内置默认消息库时使用 git HEAD 版本，避免把本机未提交的 messages/weighted.json 修改带进发布包
+    messages_bundle = BUILD / "messages_bundle"
+    shutil.copytree(ROOT / "messages", messages_bundle)
+    try:
+        head = subprocess.run(
+            ["git", "show", "HEAD:messages/weighted.json"],
+            cwd=ROOT, capture_output=True, timeout=15,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            (messages_bundle / "weighted.json").write_bytes(head.stdout)
+            print("内置默认消息库使用 git HEAD 版本（不打包本地未提交改动）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"读取 git HEAD 消息库失败，使用本地文件：{exc}")
     DIST.mkdir(parents=True, exist_ok=True)
     app_dir = DIST / args.name
     archive = DIST / f"{args.name}_v{version}_win64.zip"
@@ -84,7 +97,7 @@ def main() -> int:
         "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD),
         # 内置默认消息库与全新 Web 前端
-        "--add-data", f"{ROOT / 'messages'};messages",
+        "--add-data", f"{messages_bundle};messages",
         "--add-data", f"{web_dir};biligo/web",
         # 内置 ffmpeg（录播、DASH 合并、MP3 转码）
         "--add-binary", f"{ffmpeg};.",

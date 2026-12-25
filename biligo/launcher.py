@@ -4,10 +4,11 @@
 Edge 只负责渲染，变成无地址栏、带独立配置目录的桌面窗口。
 
 关键点：
-* 每次打开窗口都使用全新的独立 user-data-dir（放在当前用户可写的 LOCALAPPDATA），
-  避免 Edge 单实例复用/配置目录锁导致“窗口一片空白”；
+* 主窗口/迷你窗各自使用固定的独立配置目录（profile-main / profile-mini，按服务端口区分），
+  首次启动略慢，之后复用同一配置目录可秒开；启动前按配置目录标签结束上一次遗留的
+  Edge 进程，避免单实例复用/残留锁导致“窗口一片空白”；
 * 关闭窗口时按配置目录标签精确结束对应 Edge 进程（Edge 启动进程可能已交棒退出）；
-* 临时配置目录在后台清理，未及清理的由下次启动按 PID 是否存活自动回收，不阻塞退出。
+* 只有“全新临时配置目录”在关闭后清理；固定配置目录保留复用，不阻塞退出。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+import webbrowser
 from pathlib import Path
 
 from .config import APP_DIR, APP_NAME
@@ -88,13 +90,54 @@ def profile_root() -> Path:
     return fallback
 
 
+STABLE_PROFILE_PREFIX = "profile-"
+
+
+def stable_profile_path(mini: bool, slot: int | str = "") -> Path:
+    kind = "mini" if mini else "main"
+    suffix = f"-{slot}" if str(slot) else ""
+    return profile_root() / f"{STABLE_PROFILE_PREFIX}{kind}{suffix}"
+
+
+def stable_profile_dir(mini: bool, slot: int | str = "") -> Path:
+    """主窗口/迷你窗各自固定的配置目录（按服务端口区分实例），复用后启动更快。"""
+    folder = stable_profile_path(mini, slot)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def is_stable_profile(folder: Path) -> bool:
+    return folder.name.startswith(STABLE_PROFILE_PREFIX)
+
+
 def new_profile_dir(mini: bool) -> Path:
-    """为单个窗口创建独立的全新配置目录（每次启动都不复用，杜绝残留锁）。"""
+    """创建一次性的全新临时配置目录（固定配置目录异常时兜底重试，用完即清理）。"""
     kind = "mini" if mini else "main"
     tag = f"{kind}-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     folder = profile_root() / tag
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def open_external(url: str) -> bool:
+    """兜底：用系统 Edge 普通窗口打开地址（复用用户日常 Edge，必定可用），再退回默认浏览器。"""
+    edge = find_edge()
+    if edge:
+        try:
+            subprocess.Popen(
+                [edge, url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            return True
+        except OSError as exc:
+            log.debug("用 Edge 打开兜底页面失败：%s", exc)
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _pid_alive(pid: int) -> bool:
@@ -136,6 +179,9 @@ def cleanup_stale_profiles(max_age_hours: float = 12.0) -> None:
             try:
                 if not child.is_dir():
                     continue
+                if child.name.startswith(STABLE_PROFILE_PREFIX):
+                    # 固定配置目录要保留复用，不能按时间回收
+                    continue
                 parts = child.name.split("-")
                 pid = 0
                 if len(parts) >= 3 and parts[0] in ("main", "mini") and parts[1].isdigit():
@@ -176,16 +222,34 @@ def _schedule_profile_cleanup(folder: Path, delay: float = 0.8) -> None:
         pass
 
 
-def launch_window(url: str, *, mini: bool = False) -> subprocess.Popen[bytes] | None:
-    """打开 Edge app 窗口；返回进程句柄（找不到 Edge 时返回 None）。"""
+def launch_window(
+    url: str,
+    *,
+    mini: bool = False,
+    fresh: bool = False,
+    slot: int | str = "",
+) -> subprocess.Popen[bytes] | None:
+    """打开 Edge app 窗口；返回进程句柄（找不到 Edge 时返回 None）。
+
+    ``fresh=False`` 使用固定配置目录（复用预热，启动快）；
+    ``fresh=True``（固定配置目录异常时的兜底重试）使用一次性全新临时目录。
+    """
     edge = find_edge()
     if not edge:
         log.warning("未找到可用的 Edge / Chromium")
         return None
     try:
-        profile = new_profile_dir(mini)
+        if fresh:
+            profile = new_profile_dir(mini)
+        else:
+            existed = stable_profile_path(mini, slot).exists()
+            profile = stable_profile_dir(mini, slot)
+            if existed:
+                # 清掉上一次可能残留/卡死的同配置 Edge 进程，否则新窗口会被旧进程接管成空白
+                _kill_profile_processes(profile)
+                time.sleep(0.2)
     except OSError as exc:
-        log.warning("创建 Edge 临时配置目录失败：%s", exc)
+        log.warning("创建 Edge 配置目录失败：%s", exc)
         return None
     size = "480,310" if mini else "1480,940"
     position = "1180,680" if mini else "120,60"
@@ -199,6 +263,9 @@ def launch_window(url: str, *, mini: bool = False) -> subprocess.Popen[bytes] | 
         "--no-default-browser-check",
         "--hide-crash-restore-bubble",
         "--disable-background-mode",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
         "--autoplay-policy=no-user-gesture-required",
         "--disable-features=Translate,msEdgeSplitScreen,msEdgeWorkspaces,msEdgeStartupBoost",
     ]
@@ -217,7 +284,13 @@ def launch_window(url: str, *, mini: bool = False) -> subprocess.Popen[bytes] | 
             creationflags=creationflags,
         )
         proc._biligo_profile = profile  # type: ignore[attr-defined]
-        log.info("已启动 Edge 应用窗口（%s）：%s", "迷你窗" if mini else "主窗口", url)
+        log.info(
+            "已启动 Edge 应用窗口（%s，%s配置）：%s → %s",
+            "迷你窗" if mini else "主窗口",
+            "固定" if not fresh else "全新临时",
+            profile.name,
+            url,
+        )
         return proc
     except OSError as exc:
         log.warning("启动 Edge 失败：%s", exc)
@@ -297,6 +370,8 @@ def close_process_tree(proc: subprocess.Popen[bytes] | None) -> None:
                 pass
     if profile_path is not None:
         if not killed_tree:
-            # 启动进程已把窗口交给别的 Edge 进程时，按唯一配置目录名精确清理
+            # 启动进程已把窗口交给别的 Edge 进程时，按配置目录名精确清理
             _kill_profile_processes(profile_path)
-        _schedule_profile_cleanup(profile_path)
+        if not is_stable_profile(profile_path):
+            # 固定配置目录保留复用（下次启动秒开），只清理一次性临时目录
+            _schedule_profile_cleanup(profile_path)

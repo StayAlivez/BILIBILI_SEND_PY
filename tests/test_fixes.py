@@ -217,6 +217,10 @@ class LauncherProfileTests(unittest.TestCase):
             for folder in (p1, p2, m1):
                 self.assertTrue(folder.is_dir())
                 self.assertTrue(str(folder).startswith(str(self.tmp)))
+            # 固定配置目录即使很久没更新也不能被当临时目录回收
+            stable = launcher.stable_profile_dir(False, 17310)
+            old = time.time() - 100000
+            os.utime(stable, (old, old))
             # 模拟上一次已退出实例遗留的目录（PID 已不存在）
             dead = launcher.profile_root() / "main-999999-1700000000-deadbeef"
             dead.mkdir()
@@ -230,8 +234,21 @@ class LauncherProfileTests(unittest.TestCase):
             self.assertNotIn(p1.name, removed)
             self.assertNotIn(p2.name, removed)
             self.assertNotIn(m1.name, removed)
+            self.assertNotIn(stable.name, removed)
 
-    def test_launch_window_uses_fresh_profile_flags(self) -> None:
+    def test_open_external_prefers_edge_then_default_browser(self) -> None:
+        from biligo import launcher
+
+        with mock.patch.object(launcher, "find_edge", return_value="msedge.exe"), \
+             mock.patch.object(launcher.subprocess, "Popen") as popen:
+            self.assertTrue(launcher.open_external("http://127.0.0.1:17310/"))
+            self.assertEqual(popen.call_args.args[0], ["msedge.exe", "http://127.0.0.1:17310/"])
+        with mock.patch.object(launcher, "find_edge", return_value=None), \
+             mock.patch.object(launcher.webbrowser, "open", return_value=True) as wb:
+            self.assertTrue(launcher.open_external("http://127.0.0.1:17310/"))
+            wb.assert_called_once_with("http://127.0.0.1:17310/")
+
+    def test_launch_window_uses_stable_profile_and_fresh_retry(self) -> None:
         from biligo import launcher
 
         procs: list[mock.MagicMock] = []
@@ -245,25 +262,50 @@ class LauncherProfileTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp)}, clear=False), \
              mock.patch.object(launcher, "find_edge", return_value="msedge.exe"), \
+             mock.patch.object(launcher, "profile_root", return_value=self.tmp), \
+             mock.patch.object(launcher, "_kill_profile_processes") as killer, \
              mock.patch.object(launcher.subprocess, "Popen", side_effect=fake_popen) as popen:
-            first = launcher.launch_window("http://127.0.0.1:17310/", mini=False)
-            second = launcher.launch_window("http://127.0.0.1:17310/?mini=1&w=abc", mini=True)
-        self.assertIs(first, procs[0])
-        self.assertIs(second, procs[1])
-        cmd1 = popen.call_args_list[0].args[0]
-        cmd2 = popen.call_args_list[1].args[0]
-        prof1 = [arg for arg in cmd1 if arg.startswith("--user-data-dir=")][0].split("=", 1)[1]
-        prof2 = [arg for arg in cmd2 if arg.startswith("--user-data-dir=")][0].split("=", 1)[1]
-        self.assertNotEqual(prof1, prof2)
-        self.assertIn("--disable-background-mode", cmd1)
-        self.assertTrue(Path(prof1).is_dir())
-        self.assertTrue(Path(prof2).is_dir())
-        procs[0].poll.return_value = 0  # 启动进程已交棒退出，close 仍需清理对应 Edge 进程
-        with mock.patch.object(launcher, "_schedule_profile_cleanup") as cleaner, \
-             mock.patch.object(launcher, "_kill_profile_processes") as killer:
-            launcher.close_process_tree(first)
-        cleaner.assert_called_once_with(Path(prof1))
-        killer.assert_called_once_with(Path(prof1))
+            first = launcher.launch_window("http://127.0.0.1:17310/", mini=False, slot=17310)
+            # 首次创建固定配置目录时无需清理旧进程
+            killer.assert_not_called()
+            second = launcher.launch_window("http://127.0.0.1:17310/?mini=1&w=abc", mini=True, slot=17310)
+            # 主/迷你窗配置目录不同，且已有配置目录再次启动时先清掉同目录残留进程
+            self.assertIs(first, procs[0])
+            self.assertIs(second, procs[1])
+            cmd1 = popen.call_args_list[0].args[0]
+            cmd2 = popen.call_args_list[1].args[0]
+            prof1 = Path([arg for arg in cmd1 if arg.startswith("--user-data-dir=")][0].split("=", 1)[1])
+            prof2 = Path([arg for arg in cmd2 if arg.startswith("--user-data-dir=")][0].split("=", 1)[1])
+            self.assertEqual(prof1.name, "profile-main-17310")
+            self.assertEqual(prof2.name, "profile-mini-17310")
+            self.assertTrue(prof1.is_dir())
+            self.assertTrue(prof2.is_dir())
+            self.assertIn("--disable-background-mode", cmd1)
+            self.assertIn("--disable-background-networking", cmd1)
+            self.assertIn("--app=http://127.0.0.1:17310/", cmd1)
+            # 同一个固定配置目录再次启动（如重新打开窗口）会先清理残留 Edge 进程
+            launcher.launch_window("http://127.0.0.1:17310/", mini=False, slot=17310)
+            killer.assert_any_call(prof1)
+
+            # 固定配置目录关闭时只杀进程、不删除（保留预热加速下次启动）
+            procs[0].poll.return_value = 0
+            with mock.patch.object(launcher, "_schedule_profile_cleanup") as cleaner, \
+                 mock.patch.object(launcher, "_kill_profile_processes") as close_killer:
+                launcher.close_process_tree(first)
+            close_killer.assert_called_once_with(prof1)
+            cleaner.assert_not_called()
+
+            # 兜底重试使用一次性临时配置目录，关闭后需要清理
+            fresh = launcher.launch_window("http://127.0.0.1:17310/", mini=False, fresh=True, slot=17310)
+            cmd3 = popen.call_args_list[-1].args[0]
+            prof3 = Path([arg for arg in cmd3 if arg.startswith("--user-data-dir=")][0].split("=", 1)[1])
+            self.assertNotEqual(prof3.name, prof1.name)
+            self.assertTrue(prof3.name.startswith("main-"))
+            fresh.poll.return_value = 0
+            with mock.patch.object(launcher, "_schedule_profile_cleanup") as fresh_cleaner, \
+                 mock.patch.object(launcher, "_kill_profile_processes"):
+                launcher.close_process_tree(fresh)
+            fresh_cleaner.assert_called_once_with(prof3)
 
 
 class ServerFixTests(TaskFixBase):
@@ -367,6 +409,66 @@ class ServerFixTests(TaskFixBase):
         self.assertEqual(status, 200)
         self.assertTrue(self.server.mini_token_seen("mini42"))
         self.assertFalse(self.server.mini_token_seen("other"))
+
+    def test_ping_not_blocked_by_api_lock(self) -> None:
+        # 即使其它接口正持有全局 API 锁（慢操作），心跳也必须立刻返回
+        self.server.api_lock.acquire()
+        try:
+            req = urllib.request.Request(
+                self.base + "/api/ping?mini=1&w=locktoken",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            self.server.api_lock.release()
+        self.assertTrue(self.server.mini_token_seen("locktoken"))
+
+    def test_ping_keepalive_does_not_corrupt_next_request(self) -> None:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("POST", "/api/ping", body="{}", headers={"Content-Type": "application/json"})
+            first = conn.getresponse()
+            first.read()
+            self.assertEqual(first.status, 200)
+            # 复用同一条 TCP 连接请求静态资源，不能被上一次心跳的请求体污染成 501
+            conn.request("GET", "/static/js/core.js")
+            second = conn.getresponse()
+            body = second.read()
+            self.assertEqual(second.status, 200)
+            self.assertGreater(len(body), 1000)
+        finally:
+            conn.close()
+
+    def test_auto_exit_tolerates_quiet_mini_and_exits_when_client_gone(self) -> None:
+        self.server.auto_exit = True
+        self.server._had_client = True
+        # 迷你窗单独在用时：SSE 为空但心跳仍在，不能误退出
+        self.server._last_heartbeat = time.time() - 5
+        self.server._last_sse_empty = time.time() - 100
+        time.sleep(0.35)
+        self.assertFalse(self.server.stop_requested)
+        # 窗口真的关掉后：无 SSE 且心跳停止超过 30 秒才退出
+        self.server._last_heartbeat = time.time() - 60
+        self.server._last_sse_empty = time.time() - 60
+        for _ in range(40):
+            if self.server.stop_requested:
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.server.stop_requested)
+
+    def test_auto_exit_waits_longer_for_first_client(self) -> None:
+        self.server.auto_exit = True
+        self.server._started_at = time.time() - 160
+        for _ in range(40):
+            if self.server.stop_requested:
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.server.stop_requested)
 
 
 if __name__ == "__main__":
