@@ -534,9 +534,14 @@ a:hover { text-decoration: underline; }
 /* ==========================================================================
    页面：工作台 Overview
    ========================================================================== */
-.overview-stage { display: grid; grid-template-columns: minmax(0, 1.62fr) minmax(300px, 0.78fr); gap: 14px; margin-bottom: 14px; align-items: stretch; }
-.stage-card { padding: 0; overflow: hidden; display: flex; flex-direction: column; min-height: 480px; }
-.stage-slot { position: relative; flex: 1; min-height: 430px; background: #03050b; overflow: hidden; }
+.overview-stage {
+  display: grid; grid-template-columns: minmax(0, 1.62fr) minmax(300px, 0.78fr);
+  gap: 14px; margin-bottom: 14px; align-items: start;
+  container-type: inline-size;
+  --stage-h: clamp(360px, 46vh, 620px);
+}
+.stage-card { padding: 0; overflow: hidden; display: flex; flex-direction: column; height: var(--stage-h); min-height: 0; }
+.stage-slot { position: relative; flex: 1; min-height: 0; background: #03050b; overflow: hidden; }
 .stage-placeholder {
   height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
   background: radial-gradient(circle at 50% 40%, rgba(251, 114, 153, 0.13), transparent 55%), radial-gradient(circle at 75% 80%, rgba(0, 174, 236, 0.13), transparent 55%), #060913;
@@ -551,11 +556,11 @@ a:hover { text-decoration: underline; }
 }
 .danmaku-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
 .fly-danmaku {
-  position: absolute; white-space: nowrap; font-weight: 750; font-size: 19px; line-height: 1.2;
-  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.85), 0 0 12px rgba(0, 0, 0, 0.55);
-  animation: danmakuFly linear forwards; will-change: transform; opacity: 0.95;
+  position: absolute; left: 100%; top: 0; white-space: nowrap; font-weight: 700; font-size: 20px; line-height: 1.2;
+  color: #fff; pointer-events: none;
+  text-shadow: 1px 0 0 rgba(0, 0, 0, 0.92), -1px 0 0 rgba(0, 0, 0, 0.92), 0 1px 0 rgba(0, 0, 0, 0.92), 0 -1px 0 rgba(0, 0, 0, 0.92), 0 2px 4px rgba(0, 0, 0, 0.65);
+  will-change: transform; opacity: 0.96;
 }
-@keyframes danmakuFly { from { transform: translateX(105%); } to { transform: translateX(calc(-100% - 100vw)); } }
 .player-top {
   position: absolute; left: 0; right: 0; top: 0; z-index: 4; padding: 12px 14px;
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -610,7 +615,10 @@ a:hover { text-decoration: underline; }
 .player-status { font-size: 11px; color: #d5def5; text-shadow: 0 1px 4px #000; }
 .player-spacer { flex: 1; }
 
-.chat-card { padding: 0; display: flex; flex-direction: column; min-height: 480px; overflow: hidden; }
+.chat-card { padding: 0; display: flex; flex-direction: column; height: var(--stage-h); min-height: 0; max-height: var(--stage-h); overflow: hidden; }
+@supports (width: 1cqw) {
+  .overview-stage { --stage-h: max(340px, calc((100cqw - 14px) * 0.675 * 0.5625)); }
+}
 .chat-head { padding: 16px 18px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); }
 .chat-title { font-size: 14px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
 .chat-title .icon { color: var(--pink-2); }
@@ -1158,7 +1166,7 @@ select option { background-color: #141829; color: #f3f5ff; }
    ========================================================================== */
 @media (max-width: 1240px) {
   .app { grid-template-columns: 82px 252px minmax(0, 1fr); gap: 10px; padding: 10px; }
-  .overview-stage { grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr); }
+  .overview-stage { grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr); --stage-h: clamp(300px, calc((100cqw - 14px) * 0.6444 * 0.5625), 560px); }
   .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .send-layout, .downloads-layout, .workshop-grid, .library-layout, .settings-layout { grid-template-columns: minmax(0, 1fr); }
   .lib-editor { position: static; }
@@ -1166,7 +1174,9 @@ select option { background-color: #141829; color: #f3f5ff; }
 @media (max-width: 1040px) {
   .app { grid-template-columns: 80px minmax(0, 1fr); }
   .taskpane { display: none; }
-  .overview-stage { grid-template-columns: minmax(0, 1fr); }
+  .overview-stage { grid-template-columns: minmax(0, 1fr); --stage-h: auto; }
+  .stage-card { height: auto; aspect-ratio: 16 / 9; }
+  .chat-card { height: 460px; max-height: 70vh; }
   .overview-bottom { grid-template-columns: minmax(0, 1fr); }
   .page-heading .eyebrow { display: none; }
 }

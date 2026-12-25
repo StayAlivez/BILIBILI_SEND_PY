@@ -6,8 +6,8 @@
 
 用法：
     py -3 tools/publish_release.py --tag v3.0.0 \
-        --asset dist/BiliGo_v4.0.4_win64.zip \
-        --notes docs/release-v4.0.4.md --proxy http://127.0.0.1:7897
+        --asset dist/BiliGo_v4.0.5_win64.zip \
+        --notes docs/release-v4.0.5.md --proxy http://127.0.0.1:7897
 
 加 --dry-run 只检查凭据和现有 Release，不做任何修改。
 """

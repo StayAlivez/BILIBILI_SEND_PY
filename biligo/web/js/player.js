@@ -1,8 +1,6 @@
 // 直播播放器：本地 HLS 代理 + hls.js，含自定义控制条与悬浮弹幕。
 import { $, toast } from './core.js';
 
-const DANMAKU_COLORS = ['#ffffff', '#ffd1e0', '#8fe8ff', '#ffe08a', '#c9b8ff', '#a9f7d4'];
-
 export class LivePlayer {
   constructor(app) {
     this.app = app;
@@ -233,22 +231,45 @@ export class LivePlayer {
     if (!this.danmakuOn || !this.host.parentElement || this.host.classList.contains('hidden')) return;
     if (!this.video.currentSrc && !this.hls) return;
     const layer = this.danmakuLayer;
-    if (layer.childElementCount > 26) layer.firstElementChild?.remove();
+    const text = String(item.text || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!text) return;
+    const layerW = layer.clientWidth || this.video.clientWidth || 640;
+    const layerH = layer.clientHeight || this.video.clientHeight || 360;
+    if (layerW <= 0 || layerH <= 0) return;
+    while (layer.childElementCount > 60) layer.firstElementChild?.remove();
+
+    const fontSize = Math.max(15, Math.min(30, Math.round(layerH * 0.052)));
+    const lineHeight = Math.round(fontSize * 1.55);
+    const lanes = Math.max(3, Math.floor((layerH * 0.84) / lineHeight));
+    const lane = this._lane % lanes;
+    this._lane += 1;
+    const top = Math.round(layerH * 0.03 + lane * lineHeight);
+
     const span = document.createElement('span');
     span.className = 'fly-danmaku';
-    const text = String(item.text || '').replace(/\s+/g, ' ').slice(0, 40);
-    if (!text) return;
     span.textContent = text;
-    const lanes = 9;
-    const top = 8 + ((this._lane % lanes) / lanes) * 68 + Math.random() * 4;
-    this._lane += 1;
-    span.style.top = `${top}%`;
-    span.style.color = DANMAKU_COLORS[Math.floor(Math.random() * DANMAKU_COLORS.length)];
-    span.style.fontSize = `${17 + Math.round(Math.random() * 5)}px`;
-    const duration = Math.max(7, 11 - text.length * 0.08);
-    span.style.animationDuration = `${duration}s`;
-    span.addEventListener('animationend', () => span.remove());
+    span.style.top = `${top}px`;
+    span.style.fontSize = `${fontSize}px`;
+    // 起始点固定在弹幕层最右边缘（left:100%），随后按真实像素距离匀速划过整个画面
     layer.appendChild(span);
+    const textWidth = span.getBoundingClientRect().width;
+    const distance = layerW + textWidth + 8;
+    const speed = Math.max(80, layerW / 8.2); // 与回放弹幕一致：约 8.2 秒划过屏幕宽度
+    const duration = (distance / speed) * 1000;
+    const remove = () => span.remove();
+    if (typeof span.animate === 'function') {
+      const anim = span.animate(
+        [{ transform: 'translateX(0px)' }, { transform: `translateX(-${distance}px)` }],
+        { duration, easing: 'linear' }
+      );
+      anim.onfinish = remove;
+      anim.oncancel = remove;
+    } else {
+      // 极端旧内核兜底
+      span.style.transition = `transform ${duration}ms linear`;
+      requestAnimationFrame(() => { span.style.transform = `translateX(-${distance}px)`; });
+      setTimeout(remove, duration + 120);
+    }
   }
 
   pushHistoryItems(items, animate = true) {
