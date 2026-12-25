@@ -201,6 +201,12 @@ class AppRequestHandler(_SilentRequestHandler):
         query = parse_qs(parsed.query)
 
         # 不需要 API 锁/JSON 的路径
+        if path == "/api/health":
+            self._json(
+                {"ok": True, "app": "BiliGo", "version": __version__, "pid": os.getpid(), "port": app.port},
+                head=(method == "HEAD"),
+            )
+            return
         if path == "/api/events":
             self._handle_events(app, head=(method == "HEAD"))
             return
@@ -665,12 +671,12 @@ class AppServer:
                         self.request_stop()
                         break
                     if (not self._has_sse_clients()
-                            and now - self._last_sse_empty > 30.0
-                            and now - self._last_heartbeat > 30.0):
+                            and now - self._last_sse_empty > 12.0
+                            and now - self._last_heartbeat > 12.0):
                         log.info("前端窗口已关闭，自动退出")
                         self.request_stop()
                         break
-                elif now - self._started_at > 150.0:
+                elif now - self._started_at > 90.0:
                     log.warning("等待前端连接超时，自动退出")
                     self.request_stop()
                     break

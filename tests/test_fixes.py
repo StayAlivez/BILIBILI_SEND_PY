@@ -236,6 +236,29 @@ class LauncherProfileTests(unittest.TestCase):
             self.assertNotIn(m1.name, removed)
             self.assertNotIn(stable.name, removed)
 
+    def test_launch_window_adds_no_sandbox_only_when_low_integrity(self) -> None:
+        from biligo import launcher
+
+        def fake_popen(cmd, **kwargs):
+            proc = mock.MagicMock()
+            proc.pid = 4321
+            proc.poll.return_value = None
+            return proc
+
+        with mock.patch.object(launcher, "find_edge", return_value="msedge.exe"), \
+             mock.patch.object(launcher, "profile_root", return_value=self.tmp), \
+             mock.patch.object(launcher.subprocess, "Popen", side_effect=fake_popen) as popen:
+            with mock.patch.object(launcher, "is_low_integrity", return_value=True):
+                launcher.launch_window("http://127.0.0.1:17310/", mini=False, slot=17310)
+            cmd_low = popen.call_args.args[0]
+            self.assertIn("--no-sandbox", cmd_low)
+            self.assertIn("--test-type", cmd_low)
+            with mock.patch.object(launcher, "is_low_integrity", return_value=False):
+                launcher.launch_window("http://127.0.0.1:17310/", mini=False, slot=17310)
+            cmd_normal = popen.call_args.args[0]
+            self.assertNotIn("--no-sandbox", cmd_normal)
+            self.assertNotIn("--test-type", cmd_normal)
+
     def test_open_external_prefers_edge_then_default_browser(self) -> None:
         from biligo import launcher
 
@@ -403,6 +426,17 @@ class ServerFixTests(TaskFixBase):
             status, raw = self._request("/api/fs/list?path=" + urllib.parse.quote(str(self.dir)))
         self.assertEqual(status, 403)
         self.assertIn("没有权限", json.loads(raw)["error"])
+
+    def test_health_endpoint_reports_app_and_version(self) -> None:
+        from biligo import __version__
+
+        status, raw = self._request("/api/health")
+        data = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["app"], "BiliGo")
+        self.assertEqual(data["version"], __version__)
+        self.assertEqual(data["port"], self.port)
 
     def test_mini_ping_token_tracking(self) -> None:
         status, _ = self._request("/api/ping?mini=1&w=mini42", {}, "POST")

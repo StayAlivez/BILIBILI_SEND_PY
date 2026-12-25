@@ -91,6 +91,75 @@ def profile_root() -> Path:
 
 
 STABLE_PROFILE_PREFIX = "profile-"
+_INTEGRITY_CACHE: str | None = None
+
+
+def process_integrity() -> str:
+    """返回当前进程的完整性级别：low / medium / high / system（非 Windows 视为 medium）。
+
+    程序如果放在被标记为“低完整性”的目录（如某些沙箱/代理下载目录）里，
+    Windows 会以 Low 完整性启动它；此时 Edge 渲染器无法创建 LowBox 令牌而崩溃成空白窗口。
+    """
+    global _INTEGRITY_CACHE
+    if _INTEGRITY_CACHE is not None:
+        return _INTEGRITY_CACHE
+    level = "medium"
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _SID_AND_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+            class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+                _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            advapi32.GetTokenInformation.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+            ]
+            advapi32.GetTokenInformation.restype = wintypes.BOOL
+            advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+            advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+            advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            token = wintypes.HANDLE()
+            if advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+                try:
+                    size = wintypes.DWORD(0)
+                    advapi32.GetTokenInformation(token, 25, None, 0, ctypes.byref(size))
+                    if size.value:
+                        buf = ctypes.create_string_buffer(size.value)
+                        if advapi32.GetTokenInformation(token, 25, buf, size, ctypes.byref(size)):
+                            label = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+                            count = advapi32.GetSidSubAuthorityCount(label.Label.Sid).contents.value
+                            rid = advapi32.GetSidSubAuthority(label.Label.Sid, count - 1).contents.value
+                            if rid < 0x1100:
+                                level = "low"
+                            elif rid < 0x2100:
+                                level = "medium"
+                            elif rid < 0x3100:
+                                level = "high"
+                            else:
+                                level = "system"
+                finally:
+                    kernel32.CloseHandle(token)
+        except Exception:  # noqa: BLE001
+            level = "medium"
+    _INTEGRITY_CACHE = level
+    return level
+
+
+def is_low_integrity() -> bool:
+    return process_integrity() == "low"
 
 
 def stable_profile_path(mini: bool, slot: int | str = "") -> Path:
@@ -228,11 +297,13 @@ def launch_window(
     mini: bool = False,
     fresh: bool = False,
     slot: int | str = "",
+    reuse: bool = False,
 ) -> subprocess.Popen[bytes] | None:
     """打开 Edge app 窗口；返回进程句柄（找不到 Edge 时返回 None）。
 
     ``fresh=False`` 使用固定配置目录（复用预热，启动快）；
-    ``fresh=True``（固定配置目录异常时的兜底重试）使用一次性全新临时目录。
+    ``fresh=True``（固定配置目录异常时的兜底重试）使用一次性全新临时目录；
+    ``reuse=True`` 用于复用已运行的 BiliGo 服务，不清掉同配置目录下现有的 Edge 窗口。
     """
     edge = find_edge()
     if not edge:
@@ -244,7 +315,7 @@ def launch_window(
         else:
             existed = stable_profile_path(mini, slot).exists()
             profile = stable_profile_dir(mini, slot)
-            if existed:
+            if existed and not reuse:
                 # 清掉上一次可能残留/卡死的同配置 Edge 进程，否则新窗口会被旧进程接管成空白
                 _kill_profile_processes(profile)
                 time.sleep(0.2)
@@ -269,6 +340,11 @@ def launch_window(
         "--autoplay-policy=no-user-gesture-required",
         "--disable-features=Translate,msEdgeSplitScreen,msEdgeWorkspaces,msEdgeStartupBoost",
     ]
+    low_integrity = is_low_integrity()
+    if low_integrity or os.environ.get("BILIGO_EDGE_NO_SANDBOX") == "1":
+        # Low 完整性进程无法为 Edge 渲染器创建 LowBox 令牌（SBOX_ERROR_CANNOT_CREATE_LOWBOX_TOKEN），
+        # 会导致窗口空白；此时关闭 Chromium 沙箱作为兼容兜底（本程序运行在 Low 完整性下本身受限）。
+        cmd += ["--no-sandbox", "--test-type"]
     debug_port = os.environ.get("BILIGO_EDGE_DEBUG_PORT", "").strip()
     if debug_port.isdigit():
         cmd.append(f"--remote-debugging-port={debug_port}")
@@ -285,9 +361,10 @@ def launch_window(
         )
         proc._biligo_profile = profile  # type: ignore[attr-defined]
         log.info(
-            "已启动 Edge 应用窗口（%s，%s配置）：%s → %s",
+            "已启动 Edge 应用窗口（%s，%s配置%s）：%s → %s",
             "迷你窗" if mini else "主窗口",
             "固定" if not fresh else "全新临时",
+            "，低完整性兼容模式" if low_integrity else "",
             profile.name,
             url,
         )

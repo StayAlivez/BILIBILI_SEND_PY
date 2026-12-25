@@ -5,7 +5,7 @@
 
 输出：
     dist/BiliGo/BiliGo.exe                 免安装目录，双击即用（内置 Python / ffmpeg，零第三方运行库）
-    dist/BiliGo_v4.0.2_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
+    dist/BiliGo_v4.0.3_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
 """
 
 from __future__ import annotations

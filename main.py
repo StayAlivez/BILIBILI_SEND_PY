@@ -135,11 +135,85 @@ def _wait_until(check, timeout: float, stop_event: threading.Event | None = None
         time.sleep(0.25)
 
 
+def _probe_biligo(port: int, timeout: float = 1.0) -> dict | None:
+    """探测指定端口上是否已有正在运行的 BiliGo 本地服务（绕过系统代理）。"""
+    import json
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("ok") and data.get("app") == "BiliGo":
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    # 兼容没有 /api/health 的旧版本（4.0.2 及以前）：用 bootstrap 识别
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/bootstrap", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("ok") and data.get("version") and isinstance(data.get("settings"), dict):
+            return {
+                "ok": True,
+                "app": "BiliGo",
+                "version": str(data.get("version")),
+                "pid": None,
+                "port": port,
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _shutdown_biligo(port: int) -> bool:
+    """请旧版本 BiliGo 实例优雅退出并等待端口释放。"""
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/system/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener.open(req, timeout=1.5).read()
+    except Exception:  # noqa: BLE001
+        pass
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if _probe_biligo(port, timeout=0.4) is None:
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def run_web(args: argparse.Namespace) -> int:
     from biligo import __version__
     from biligo.controller import AppController
     from biligo.launcher import cleanup_stale_profiles, close_process_tree, launch_window, open_external
     from biligo.server import AppServer
+
+    web_only = bool(args.web_only) or os.environ.get("BILIGO_NO_BROWSER") == "1"
+    preferred_port = args.port or 17310
+    if not web_only:
+        existing = _probe_biligo(preferred_port)
+        if existing is not None:
+            existing_version = str(existing.get("version") or "")
+            existing_url = f"http://127.0.0.1:{preferred_port}"
+            if existing_version == __version__:
+                # 旧窗口关掉了但旧服务还活着：直接复用它并开个新窗口，不必再起第二个进程
+                log.info("检测到已运行的 BiliGo v%s（PID %s），复用本地服务：%s",
+                         existing_version or "?", existing.get("pid", "?"), existing_url)
+                proc = launch_window(existing_url, mini=False, slot=preferred_port, reuse=True)
+                if proc is None:
+                    open_external(existing_url)
+                print(f"已复用运行中的 BiliGo：{existing_url}", flush=True)
+                return 0
+            # 版本不同：先让旧进程退出，避免新旧版本同时占端口/写同一份配置
+            log.info("发现旧版本 BiliGo v%s（PID %s），先关闭再启动 v%s",
+                     existing_version or "?", existing.get("pid", "?"), __version__)
+            _shutdown_biligo(preferred_port)
 
     # 上次实例遗留的临时 Edge 配置目录在后台回收，不阻塞启动
     threading.Thread(target=cleanup_stale_profiles, name="stale-profile-cleanup", daemon=True).start()
@@ -148,7 +222,6 @@ def run_web(args: argparse.Namespace) -> int:
     window_procs: list = []
     windows_lock = threading.Lock()
     stop_watchers = threading.Event()
-    web_only = bool(args.web_only) or os.environ.get("BILIGO_NO_BROWSER") == "1"
     # 固定配置目录正常 1~3 秒即可加载；超时后先用全新临时目录兜底重试，再回退默认浏览器
     WINDOW_WAIT_SECONDS = 18.0
 
