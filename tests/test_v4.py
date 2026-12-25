@@ -481,7 +481,7 @@ class ServerApiTests(ControllerV4Base):
         self.assertEqual(status, 200)
         payload = json.loads(raw)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["version"], "4.0.3")
+        self.assertEqual(payload["version"], "4.0.4")
         self.assertEqual(len(payload["tasks"]), 1)
         self.assertIn("single_pending", payload["tasks"][0])
         status, _, raw = self._request("/overlay?task=t1")

@@ -1510,6 +1510,11 @@ async function openSystemTarget(payload) {
   try {
     await api('/api/system/open', { method: 'POST', body: payload });
   } catch (err) {
+    if (err.status === 403 && err.data?.path) {
+      copyText(err.data.path, '受限目录无法自动打开，路径已复制');
+      toast('当前程序运行在受限目录，Windows 不允许启动资源管理器；路径已复制，可手动粘贴到地址栏打开，或把软件解压到桌面后再使用', 'warn', 5600);
+      return;
+    }
     toast(err.message || '无法打开路径', 'error');
   }
 }
@@ -2095,66 +2100,108 @@ async function initMini() {
   $('#playerHost')?.remove();
   const shell = document.createElement('div');
   shell.className = 'mini-shell';
-  document.body.appendChild(shell);
-  let state = null;
-  let busy = false;
-  let loadError = '';
-  let lastMessage = '就绪';
-  const render = () => {
-    if (!state) {
-      shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">BiliGo 迷你控制窗</div></div>
-        <div class="mini-body">
-          <div class="mini-meta">${loadError ? `连接失败：${esc(loadError)}` : '正在连接本地服务…'}</div>
-          ${loadError ? `<button class="btn primary" data-mini-action="retry">${icon('refresh')} 重试连接</button>` : ''}
-        </div>`;
-      return;
-    }
-    const tasks = state.tasks || [];
-    const t = tasks.find((x) => x.id === state.active_task_id) || tasks[0];
-    if (!t) {
-      shell.innerHTML = `<div class="mini-head"><div class="mini-logo">${icon('sparkles')}</div><div class="mini-meta">BiliGo 迷你控制窗</div></div>
-        <div class="mini-body"><div class="mini-meta">还没有任务，请回到主窗口新建任务</div></div>`;
-      return;
-    }
-    const running = !!t.runtime?.running;
-    const live = Number(t.room_live_status) === 1;
-    const stat = t.cookie_state?.label || '未填写';
-    shell.innerHTML = `
-      <div class="mini-head">
-        <div class="mini-logo">${icon('sparkles')}</div>
-        <select class="mini-task-select" id="miniTaskSelect">${tasks.map((x) => `<option value="${x.id}" ${x.id === t.id ? 'selected' : ''}>${esc(x.name)} · 房间 ${x.room_id}</option>`).join('')}</select>
-        <span class="mini-status"><span class="live-dot ${live ? 'on' : running ? 'run' : ''}"></span>${running ? '发送中' : live ? '直播中' : '待命'}</span>
-      </div>
-      <div class="mini-meta">${esc(stat)} · 房间 ${t.room_id}${t.anchor_name ? ` · ${esc(t.anchor_name)}` : ''}${t.recording ? ' · 录制中' : ''}</div>
+  shell.innerHTML = `
+    <div class="mini-head">
+      <div class="mini-logo">${icon('sparkles')}</div>
+      <select class="mini-task-select" id="miniTaskSelect" aria-label="切换任务"></select>
+      <span class="mini-status" id="miniStatus"></span>
+    </div>
+    <div class="mini-meta" id="miniMeta">BiliGo 迷你控制窗</div>
+    <div class="mini-body" id="miniBody" style="display:none"></div>
+    <div class="mini-main" id="miniMain" style="display:none">
       <div class="mini-row">
-        <button class="btn ${running ? 'danger' : 'primary'}" data-mini-action="toggle-run" style="flex:1">${icon(running ? 'stop' : 'play')} ${running ? '停止发送' : '启动发送'}</button>
-        <button class="btn ghost" data-mini-action="toggle-record">${icon('record')} ${t.recording ? '停止录制' : '录制'}</button>
-        <button class="btn ghost" data-mini-action="detect">${icon('live')}</button>
+        <button class="btn primary" id="miniRunBtn" data-mini-action="toggle-run"></button>
+        <button class="btn ghost" id="miniRecBtn" data-mini-action="toggle-record"></button>
+        <button class="btn ghost" data-mini-action="detect" title="检测直播间">${icon('live')}</button>
       </div>
       <div class="mini-row">
         <input class="input" id="miniText" maxlength="30" placeholder="单条速发…" />
         <button class="btn primary" data-mini-action="send">${icon('send')} 发送</button>
       </div>
-      <div class="mini-toast">${esc(lastMessage)}</div>`;
-    shell.querySelector('#miniTaskSelect').addEventListener('change', async (event) => {
-      try {
-        await api('/api/tasks', { method: 'POST', body: { action: 'select', task_id: event.target.value } });
-        await load();
-      } catch (err) { lastMessage = err.message; render(); }
-    });
-    shell.querySelector('#miniText').addEventListener('keydown', async (event) => {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        await miniSend(t.id, event.target.value);
-      }
-    });
+    </div>
+    <div class="mini-toast" id="miniToast">就绪</div>`;
+  document.body.appendChild(shell);
+
+  const sel = shell.querySelector('#miniTaskSelect');
+  const statusEl = shell.querySelector('#miniStatus');
+  const metaEl = shell.querySelector('#miniMeta');
+  const bodyEl = shell.querySelector('#miniBody');
+  const mainEl = shell.querySelector('#miniMain');
+  const runBtn = shell.querySelector('#miniRunBtn');
+  const recBtn = shell.querySelector('#miniRecBtn');
+  const toastEl = shell.querySelector('#miniToast');
+  const inputEl = shell.querySelector('#miniText');
+
+  let state = null;
+  let busy = false;
+  let loadError = '';
+  let lastMessage = '就绪';
+  let optionsSig = '';
+  let initialized = false;
+
+  const currentTask = () => {
+    if (!state) return null;
+    const tasks = state.tasks || [];
+    return tasks.find((x) => x.id === state.active_task_id) || tasks[0] || null;
   };
+
+  // 只更新文字/状态，不重建下拉框和输入框：
+  // 避免 1.8 秒轮询把正在展开的原生下拉菜单销毁（表现为“下拉框自动消失”），也不会打断输入。
+  const render = () => {
+    toastEl.textContent = lastMessage;
+    if (!state) {
+      sel.innerHTML = '<option value="">BiliGo 迷你控制窗</option>';
+      sel.disabled = true;
+      optionsSig = '';
+      statusEl.innerHTML = '';
+      metaEl.textContent = loadError ? '' : '正在连接本地服务…';
+      mainEl.style.display = 'none';
+      bodyEl.style.display = 'flex';
+      bodyEl.innerHTML = loadError
+        ? `<div class="mini-body-msg">连接失败：${esc(loadError)}</div><button class="btn primary" data-mini-action="retry">${icon('refresh')} 重试连接</button>`
+        : '<div class="mini-body-msg">正在连接本地服务…</div>';
+      return;
+    }
+    const tasks = state.tasks || [];
+    const t = currentTask();
+    if (!t) {
+      sel.innerHTML = '<option value="">暂无任务</option>';
+      sel.disabled = true;
+      optionsSig = '';
+      statusEl.innerHTML = '';
+      metaEl.textContent = '';
+      mainEl.style.display = 'none';
+      bodyEl.style.display = 'flex';
+      bodyEl.innerHTML = '<div class="mini-body-msg">还没有任务，请回到主窗口新建任务</div>';
+      return;
+    }
+    // 任务列表变化才重建 option；下拉框展开（保持焦点）时一定不动它
+    const sig = JSON.stringify(tasks.map((x) => [x.id, x.name, x.room_id, x.id === t.id]));
+    if (sig !== optionsSig && document.activeElement !== sel) {
+      optionsSig = sig;
+      sel.innerHTML = tasks.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} · 房间 ${x.room_id}</option>`).join('');
+      sel.value = t.id;
+    }
+    sel.disabled = tasks.length <= 1;
+    const running = !!t.runtime?.running;
+    const live = Number(t.room_live_status) === 1;
+    const stat = t.cookie_state?.label || '未填写';
+    statusEl.innerHTML = `<span class="live-dot ${live ? 'on' : running ? 'run' : ''}"></span>${running ? '发送中' : live ? '直播中' : '待命'}`;
+    metaEl.textContent = `${stat} · 房间 ${t.room_id}${t.anchor_name ? ` · ${t.anchor_name}` : ''}${t.recording ? ' · 录制中' : ''}`;
+    runBtn.className = `btn ${running ? 'danger' : 'primary'}`;
+    runBtn.style.flex = '1';
+    runBtn.innerHTML = `${icon(running ? 'stop' : 'play')} ${running ? '停止发送' : '启动发送'}`;
+    recBtn.className = 'btn ghost';
+    recBtn.innerHTML = `${icon('record')} ${t.recording ? '停止录制' : '录制'}`;
+    bodyEl.style.display = 'none';
+    mainEl.style.display = 'flex';
+  };
+
   const miniSend = async (taskId, text) => {
     if (!text.trim()) return;
     try {
       await api(`/api/tasks/${taskId}/send`, { method: 'POST', body: { text: text.trim() } });
-      const input = shell.querySelector('#miniText');
-      if (input) input.value = '';
+      inputEl.value = '';
       lastMessage = `已发送：${text.trim()}`;
       render();
     } catch (err) {
@@ -2162,6 +2209,7 @@ async function initMini() {
       render();
     }
   };
+
   const load = async () => {
     if (busy) return;
     busy = true;
@@ -2178,6 +2226,27 @@ async function initMini() {
       busy = false;
     }
   };
+
+  sel.addEventListener('change', async (event) => {
+    const taskId = event.target.value;
+    if (!taskId) return;
+    try {
+      await api('/api/tasks', { method: 'POST', body: { action: 'select', task_id: taskId } });
+      lastMessage = '已切换任务';
+      await load();
+      sel.blur();
+    } catch (err) {
+      lastMessage = err.message || '切换任务失败';
+      render();
+    }
+  });
+  inputEl.addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const t = currentTask();
+    if (t) await miniSend(t.id, inputEl.value);
+  });
+
   shell.addEventListener('click', async (event) => {
     const btn = event.target.closest('[data-mini-action]');
     if (!btn) return;
@@ -2187,8 +2256,7 @@ async function initMini() {
       await load();
       return;
     }
-    if (!state) return;
-    const t = (state.tasks || []).find((x) => x.id === state.active_task_id) || state.tasks[0];
+    const t = currentTask();
     if (!t) return;
     const action = btn.dataset.miniAction;
     try {
@@ -2208,8 +2276,7 @@ async function initMini() {
         await api(`/api/tasks/${t.id}/detect`, { method: 'POST' });
         lastMessage = '正在检测直播间…';
       } else if (action === 'send') {
-        const input = shell.querySelector('#miniText');
-        await miniSend(t.id, input?.value || '');
+        await miniSend(t.id, inputEl.value);
         return;
       }
       await load();
@@ -2218,6 +2285,7 @@ async function initMini() {
       render();
     }
   });
+
   render();
   await load();
   setInterval(load, 1800);

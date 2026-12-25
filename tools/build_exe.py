@@ -5,7 +5,7 @@
 
 输出：
     dist/BiliGo/BiliGo.exe                 免安装目录，双击即用（内置 Python / ffmpeg，零第三方运行库）
-    dist/BiliGo_v4.0.3_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
+    dist/BiliGo_v4.0.4_win64.zip           整个目录的压缩包，解压后双击 BiliGo.exe
 """
 
 from __future__ import annotations
@@ -74,16 +74,24 @@ def main() -> int:
     DIST.mkdir(parents=True, exist_ok=True)
     app_dir = DIST / args.name
     archive = DIST / f"{args.name}_v{version}_win64.zip"
-    # 已存在的同名输出先挪走，避免 Windows 文件锁导致 PyInstaller 清理失败
+    # 已存在的同名输出先挪走，避免 Windows 文件锁导致 PyInstaller 清理失败；
+    # 如果旧目录正被资源管理器/其他程序占用无法改名，则改到临时输出目录构建后覆盖同步。
+    build_in_place = True
     if app_dir.exists() or archive.exists():
         stash = ROOT / ".build" / "old_output" / stamp
         stash.mkdir(parents=True, exist_ok=True)
         for item in (app_dir, archive):
-            if item.exists():
-                try:
-                    item.rename(stash / item.name)
-                except OSError as exc:
-                    raise SystemExit(f"无法移动旧构建产物 {item}：{exc}")
+            if not item.exists():
+                continue
+            try:
+                item.rename(stash / item.name)
+            except OSError as exc:
+                print(f"旧输出 {item.name} 暂时无法移动（可能被资源管理器占用）：{exc}")
+                print("改为在临时输出目录构建，完成后覆盖更新，已存在的数据文件不受影响。")
+                build_in_place = False
+    dist_target = DIST if build_in_place else (BUILD / "dist")
+    if not build_in_place:
+        dist_target.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         str(python), "-m", "PyInstaller",
@@ -93,7 +101,7 @@ def main() -> int:
         "--windowed" if not args.console else "--console",
         "--name", args.name,
         "--icon", str(icon),
-        "--distpath", str(DIST),
+        "--distpath", str(dist_target),
         "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD),
         # 内置默认消息库与全新 Web 前端
@@ -122,6 +130,8 @@ def main() -> int:
     result = subprocess.run(cmd, cwd=ROOT)
     if result.returncode != 0:
         raise SystemExit(f"PyInstaller 构建失败（exit {result.returncode}）")
+    if not build_in_place:
+        app_dir = dist_target / args.name
     exe = app_dir / f"{args.name}.exe"
     if not exe.exists():
         raise SystemExit(f"构建结束但没有找到 {exe}")
@@ -140,13 +150,29 @@ def main() -> int:
         "- 本工具仅供个人学习使用。\n",
         encoding="utf-8-sig",
     )
+    if not build_in_place:
+        # 覆盖同步进 dist/BiliGo：只覆盖程序文件，保留 config/recordings/data 等用户数据
+        final_dir = DIST / args.name
+        final_dir.mkdir(parents=True, exist_ok=True)
+        for name in (f"{args.name}.exe", "使用说明.txt"):
+            for attempt in range(10):
+                try:
+                    shutil.copy2(app_dir / name, final_dir / name)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(1.0)
+        shutil.copytree(app_dir / "_internal", final_dir / "_internal", dirs_exist_ok=True)
+        print(f"已将新构建覆盖到 {final_dir}（保留现有配置与录播数据）")
     if archive.exists():
         archive.unlink()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for path in sorted(app_dir.rglob("*")):
             if path.is_file():
-                zf.write(path, path.relative_to(DIST))
-    print(f"程序目录：{app_dir}（{dir_size(app_dir) / 1024 / 1024:.1f} MB）")
+                zf.write(path, path.relative_to(app_dir.parent))
+    shown_dir = (DIST / args.name) if not build_in_place else app_dir
+    print(f"程序目录：{shown_dir}（{dir_size(app_dir) / 1024 / 1024:.1f} MB）")
     print(f"可执行文件：{exe}（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
     print(f"发布压缩包：{archive}（{archive.stat().st_size / 1024 / 1024:.1f} MB，耗时 {time.time() - started:.0f} 秒）")
     print(f"构建目录：{BUILD}（{dir_size(BUILD) / 1024 / 1024:.1f} MB）")

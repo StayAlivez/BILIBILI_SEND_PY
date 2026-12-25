@@ -85,6 +85,7 @@ from .config import (
 )
 from .db import Database
 from .downloader import DownloadManager
+from .exporter import RecordExporter
 from .emoticons import EmoticonCache
 from .live_ws import LiveDanmakuStream, LiveWsError
 from .logbus import success
@@ -224,6 +225,7 @@ class AppController:
         self.downloader = DownloadManager(self)
         self.downloads = self.downloader.jobs
         self.recorder = RecorderManager(self)
+        self.exporter = RecordExporter(self)
 
         for task in self.cfg.tasks:
             self.cookie_states[task.id] = local_cookie_state(task.cookie)
@@ -2342,6 +2344,10 @@ class AppController:
             self.recorder.shutdown()
         except Exception:  # noqa: BLE001
             log.exception("关闭录制器失败")
+        try:
+            self.exporter.shutdown()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭弹幕视频导出器失败")
         try:
             self.downloader.shutdown()
         except Exception:  # noqa: BLE001

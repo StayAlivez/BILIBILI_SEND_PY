@@ -4,6 +4,7 @@ import {
   fmtClock, fmtDateTime, fmtDuration, fmtBytes, fmtNumber, fmtRelative, hashHue,
 } from './core.js';
 import { renderTimeline } from './charts.js';
+import { DanmakuCanvasRenderer } from './danmaku.js';
 
 // ============================================================================
 // Cookie 弹窗
@@ -717,10 +718,11 @@ export function openReplayModal(app, recId) {
   let startedAt = 0;
   let buckets = [];
   let bucketSeconds = 15;
-  let scrollTimer = null;
-  let lastOffset = 0;
   let syncDanmaku = true;
   let rafPending = false;
+  let dmRenderer = null;
+  let exportTimer = null;
+  let exportJob = null;
 
   const design = () => {
     const segs = rec.files || [];
@@ -769,24 +771,10 @@ export function openReplayModal(app, recId) {
     return (Number(seg.start_offset) || 0) + (video?.currentTime || 0);
   };
 
-  const spawnReplayDanmaku = (text) => {
-    if (!syncDanmaku || !layer) return;
-    if (layer.childElementCount > 24) layer.firstElementChild?.remove();
-    const span = document.createElement('span');
-    span.className = 'fly-danmaku';
-    span.textContent = text;
-    const colors = ['#ffffff', '#ffd1e0', '#8fe8ff', '#ffe08a', '#c9b8ff'];
-    span.style.top = `${6 + Math.random() * 72}%`;
-    span.style.color = colors[Math.floor(Math.random() * colors.length)];
-    span.style.fontSize = `${15 + Math.round(Math.random() * 4)}px`;
-    span.style.animationDuration = `${7 + Math.random() * 3}s`;
-    span.addEventListener('animationend', () => span.remove());
-    layer.appendChild(span);
-  };
-
-  const resetDanmakuPointer = (offset) => {
-    lastOffset = offset;
-    if (layer) layer.innerHTML = '';
+  const resetDanmaku = (offset = null) => {
+    if (!dmRenderer) return;
+    dmRenderer.reset();
+    if (offset !== null) dmRenderer._lastOffset = offset;
   };
 
   const updateSideDanmaku = (offset) => {
@@ -807,15 +795,6 @@ export function openReplayModal(app, recId) {
   const onTimeUpdate = () => {
     if (!video || !rec) return;
     const cur = currentOffset();
-    if (syncDanmaku) {
-      if (cur < lastOffset - 0.6 || cur > lastOffset + 8) {
-        resetDanmakuPointer(cur);
-      } else {
-        const fresh = (rec.danmaku || []).filter((d) => d.offset > lastOffset && d.offset <= cur).slice(0, 18);
-        fresh.forEach((d) => spawnReplayDanmaku(`${d.nickname ? `${d.nickname}: ` : ''}${d.text}`));
-        lastOffset = cur;
-      }
-    }
     updateSideDanmaku(cur);
     if (!rafPending) {
       rafPending = true;
@@ -839,7 +818,8 @@ export function openReplayModal(app, recId) {
     loadToken += 1;
     const token = loadToken;
     const segStart = Number(segs[index].start_offset) || 0;
-    resetDanmakuPointer(segStart + offsetInSeg);
+    if (dmRenderer) dmRenderer.setBaseOffset(segStart);
+    resetDanmaku(segStart + offsetInSeg);
     video.src = segs[index].url;
     video.load();
     video.onloadedmetadata = () => {
@@ -847,8 +827,9 @@ export function openReplayModal(app, recId) {
       try {
         video.currentTime = Math.max(0, Math.min(offsetInSeg, Math.max(0, (video.duration || 0) - 0.1)));
       } catch {}
-      if (autoPlay) video.play().catch(() => {});
+      resetDanmaku();
       drawTimeline();
+      if (autoPlay) video.play().catch(() => {});
     };
   };
 
@@ -880,13 +861,15 @@ export function openReplayModal(app, recId) {
           <div>
             <div class="replay-player-wrap">
               <video id="replayVideo" controls playsinline preload="metadata"></video>
-              <div class="replay-danmaku-layer" id="replayDanmakuLayer"></div>
+              <canvas class="replay-danmaku-layer" id="replayDanmakuLayer"></canvas>
             </div>
             <div class="replay-toolbar">
               <div class="replay-seg-chips">${segs.map((seg, idx) => `<button class="seg-chip" data-replay-seg="${idx}">P${idx + 1} · ${fmtDuration(seg.start_offset || 0)}</button>`).join('')}</div>
               <span class="spacer"></span>
+              <button class="btn primary sm" id="replayExportBtn" type="button">${icon('download')} 导出弹幕版</button>
               <label class="switch"><input type="checkbox" id="replaySync" checked/><span class="switch-track"></span><span class="switch-label">弹幕同步</span></label>
             </div>
+            <div class="replay-export-info field-hint" id="replayExportInfo"></div>
             <div class="replay-timeline-wrap"><canvas id="replayTimeline"></canvas></div>
           </div>
           <div class="replay-side">
@@ -913,6 +896,8 @@ export function openReplayModal(app, recId) {
           </div>
         </div>`,
       onClose: () => {
+        if (exportTimer) { clearInterval(exportTimer); exportTimer = null; }
+        if (dmRenderer) { dmRenderer.destroy(); dmRenderer = null; }
         if (video) {
           try { video.pause(); video.removeAttribute('src'); video.load(); } catch {}
         }
@@ -921,7 +906,12 @@ export function openReplayModal(app, recId) {
     timelineCanvas = modal.el.querySelector('#replayTimeline');
     video = modal.el.querySelector('#replayVideo');
     layer = modal.el.querySelector('#replayDanmakuLayer');
+    dmRenderer = new DanmakuCanvasRenderer(layer);
+    dmRenderer.setVideo(video);
+    dmRenderer.setItems(rec.danmaku || []);
+    dmRenderer.setEnabled(syncDanmaku);
     video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('seeked', () => { dmRenderer?.reset(); });
     video.addEventListener('ended', () => {
       if (currentSeg + 1 < (rec.files || []).length) loadSegment(currentSeg + 1, 0, true);
     });
@@ -941,8 +931,97 @@ export function openReplayModal(app, recId) {
     });
     modal.el.querySelector('#replaySync').addEventListener('change', (event) => {
       syncDanmaku = event.target.checked;
-      if (!syncDanmaku && layer) layer.innerHTML = '';
+      dmRenderer?.setEnabled(syncDanmaku);
     });
+
+    // ---------------- 导出带弹幕视频（后端烧录 ASS 字幕） ----------------
+    const exportBtn = modal.el.querySelector('#replayExportBtn');
+    const exportInfo = modal.el.querySelector('#replayExportInfo');
+    const activeRecord = ['recording', 'stopping'].includes(rec.status);
+    const hasDanmaku = (rec.danmaku || []).length > 0;
+    const stopExportPoll = () => {
+      if (exportTimer) { clearInterval(exportTimer); exportTimer = null; }
+    };
+    const updateExportUi = (job) => {
+      const prev = exportJob?.status;
+      exportJob = job;
+      if (!exportBtn || !exportInfo) return;
+      exportBtn.disabled = false;
+      if (!job) {
+        exportBtn.dataset.mode = 'start';
+        exportBtn.innerHTML = `${icon('download')} 导出弹幕版`;
+        exportBtn.disabled = activeRecord || !hasDanmaku;
+        exportInfo.textContent = activeRecord
+          ? '录制结束后可导出内嵌弹幕视频'
+          : !hasDanmaku ? '录制期间没有采集到弹幕，无法导出' : '把弹幕按原版滚动样式烧录进 MP4（保存到 exports 目录）';
+        return;
+      }
+      if (job.status === 'queued' || job.status === 'running') {
+        const pct = Math.round(Number(job.progress) || 0);
+        exportBtn.dataset.mode = 'running';
+        exportBtn.disabled = true;
+        exportBtn.innerHTML = `${icon('refresh')} 导出中 ${pct}%`;
+        exportInfo.textContent = job.message || '正在烧录弹幕并转码…';
+      } else if (job.status === 'done') {
+        exportBtn.dataset.mode = 'download';
+        exportBtn.innerHTML = `${icon('download')} 下载弹幕视频`;
+        exportInfo.innerHTML = `已导出：${esc(job.output_name || '弹幕版视频')} · 点击按钮下载，或到 exports 目录查看`;
+        if (prev !== 'done') toast('弹幕版视频导出完成，可点击下载', 'success', 4200);
+      } else if (job.status === 'error') {
+        exportBtn.dataset.mode = 'start';
+        exportBtn.innerHTML = `${icon('refresh')} 重新导出`;
+        exportInfo.textContent = `导出失败：${job.error || job.message || '未知错误'}`;
+      } else {
+        exportBtn.dataset.mode = 'start';
+        exportBtn.innerHTML = `${icon('download')} 导出弹幕版`;
+        exportInfo.textContent = '已取消导出';
+      }
+    };
+    const pollExport = async () => {
+      if (!modal) return;
+      try {
+        const res = await api(`/api/records/${encodeURIComponent(recId)}/export`);
+        const job = res.job || null;
+        updateExportUi(job);
+        if (job && ['queued', 'running'].includes(job.status)) {
+          if (!exportTimer) exportTimer = setInterval(pollExport, 900);
+        } else {
+          stopExportPoll();
+        }
+      } catch (err) {
+        stopExportPoll();
+      }
+    };
+    if (exportBtn) {
+      exportBtn.addEventListener('click', async () => {
+        const mode = exportBtn.dataset.mode || 'start';
+        if (mode === 'download') {
+          const link = document.createElement('a');
+          link.href = `/api/records/${encodeURIComponent(recId)}/export/file`;
+          link.download = exportJob?.output_name || 'danmaku-video.mp4';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          toast('开始下载弹幕版视频，请留意浏览器下载列表', 'info', 3600);
+          return;
+        }
+        if (mode === 'running' || exportBtn.disabled) return;
+        try {
+          exportBtn.disabled = true;
+          exportBtn.innerHTML = `${icon('refresh')} 准备导出…`;
+          const res = await api(`/api/records/${encodeURIComponent(recId)}/export`, { method: 'POST', body: {} });
+          updateExportUi(res.job);
+          if (!exportTimer) exportTimer = setInterval(pollExport, 900);
+        } catch (err) {
+          updateExportUi(null);
+          exportInfo.textContent = `导出失败：${err.message || '无法开始导出'}`;
+          toast(err.message || '无法开始导出', 'error', 4200);
+        }
+      });
+      updateExportUi(null);
+      pollExport();
+    }
+
     loadSegment(0, 0, false);
     drawTimeline();
   }).catch((err) => {

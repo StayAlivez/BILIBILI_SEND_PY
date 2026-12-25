@@ -176,9 +176,23 @@ class OpenPathTests(unittest.TestCase):
 
         folder = Path(tempfile.mkdtemp(prefix="open_dir_", dir=TEST_TMP if TEST_TMP.exists() else None))
         try:
-            with mock.patch.object(server_mod.subprocess, "Popen") as popen:
+            with mock.patch.object(server_mod, "is_low_integrity", return_value=False), \
+                 mock.patch.object(server_mod.subprocess, "Popen") as popen:
                 server_mod.open_path_with_system(folder)
                 popen.assert_called_once_with(["explorer.exe", str(folder)])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_open_path_in_low_integrity_does_not_spawn_explorer(self) -> None:
+        from biligo import server as server_mod
+
+        folder = Path(tempfile.mkdtemp(prefix="open_low_", dir=TEST_TMP if TEST_TMP.exists() else None))
+        try:
+            with mock.patch.object(server_mod, "is_low_integrity", return_value=True), \
+                 mock.patch.object(server_mod.subprocess, "Popen") as popen:
+                with self.assertRaises(PermissionError):
+                    server_mod.open_path_with_system(folder)
+                popen.assert_not_called()
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
@@ -190,7 +204,8 @@ class OpenPathTests(unittest.TestCase):
         try:
             target = folder / "video.mp4"
             target.write_bytes(b"x")
-            with mock.patch.object(server_mod.subprocess, "Popen") as popen:
+            with mock.patch.object(server_mod, "is_low_integrity", return_value=False), \
+                 mock.patch.object(server_mod.subprocess, "Popen") as popen:
                 server_mod.open_path_with_system(target)
                 popen.assert_called_once_with(["explorer.exe", "/select,", str(target)])
         finally:

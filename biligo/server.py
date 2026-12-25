@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import __version__
 from .client import BilibiliClient, BilibiliError, DEFAULT_USER_AGENT, Emoticon, HistoryDanmaku
 from .config import APP_DIR, DATA_DIR, DOWNLOAD_DIR, EXPORT_DIR, RECORD_QN_LABELS, SOURCE_LABELS, MODE_LABELS
+from .launcher import is_low_integrity
 from .messages import parse_message_dicts
 from .workshop import analyze_rows
 
@@ -46,6 +47,13 @@ def open_path_with_system(path: Path) -> None:
     ``[WinError 5] 拒绝访问``；改用 ``explorer.exe <dir>`` 可稳定打开。
     """
     if os.name == "nt":
+        if is_low_integrity():
+            # 低完整性进程启动 explorer.exe 会触发 0xc0000142（DLL 初始化失败），
+            # 改为明确提示并返回路径，由前端复制给用户手动打开。
+            raise PermissionError(
+                "当前程序运行在系统受限目录（低完整性），Windows 不允许它启动资源管理器；"
+                "请把 BiliGo 解压到桌面或任意普通文件夹后再运行。要打开的路径：" + str(path)
+            )
         if path.is_dir():
             subprocess.Popen(["explorer.exe", str(path)])
         else:
@@ -274,6 +282,9 @@ class AppRequestHandler(_SilentRequestHandler):
         elif kind == "bytes":
             data, content_type, headers = payload
             self._send(status, data, content_type, headers=headers, head=(method == "HEAD"))
+        elif kind == "download":
+            path_obj, filename = payload
+            self._send_download(path_obj, filename, head=(method == "HEAD"))
         else:
             self._json({"ok": False, "error": "未知响应类型"}, 500)
 
@@ -325,6 +336,34 @@ class AppRequestHandler(_SilentRequestHandler):
             headers={"Cache-Control": cache},
             head=head,
         )
+
+    def _send_download(self, path: Path, filename: str, head: bool = False) -> None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            self._json({"ok": False, "error": "导出文件已不存在"}, 404)
+            return
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("_") or "danmaku-video.mp4"
+        if not ascii_name.lower().endswith(".mp4"):
+            ascii_name += ".mp4"
+        encoded = quote(filename)
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if head:
+            return
+        try:
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(512 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     # ---------------------------------------------------------------- SSE
     def _handle_events(self, app: "AppServer", head: bool = False) -> None:
@@ -865,6 +904,8 @@ class AppServer:
                 return fail("目标路径不存在", 404)
             try:
                 open_path_with_system(target_path)
+            except PermissionError as exc:
+                return fail(str(exc), 403, path=str(target_path))
             except Exception as exc:  # noqa: BLE001
                 return fail(f"打开失败：{exc}", 500)
             return ok({"path": str(target_path)})
@@ -1309,6 +1350,33 @@ class AppServer:
             if not controller.stop_recording(rec_id):
                 return fail("录制不存在或已停止", 404)
             return ok()
+        rec_export = re.fullmatch(r"/api/records/([^/]+)/export", path)
+        if rec_export:
+            rec_id = rec_export.group(1)
+            if method == "GET":
+                return ok({"job": controller.exporter.status(rec_id)})
+            if method == "POST":
+                try:
+                    job = controller.exporter.start(rec_id)
+                except ValueError as exc:
+                    return fail(str(exc), 400)
+                return ok({"job": job})
+            if method == "DELETE":
+                return ok({"cancelled": controller.exporter.cancel(rec_id)})
+            return fail("不支持的请求方法", 405)
+        rec_export_file = re.fullmatch(r"/api/records/([^/]+)/export/(?:file|download)", path)
+        if method in ("GET", "HEAD") and rec_export_file:
+            job = controller.exporter.status(rec_export_file.group(1))
+            if not job or job.get("status") != "done" or not job.get("output"):
+                return fail("还没有导出完成的弹幕视频", 404)
+            output = Path(str(job["output"])).resolve()
+            try:
+                output.relative_to(EXPORT_DIR.resolve())
+            except ValueError:
+                return fail("导出路径无效", 403)
+            if not output.is_file():
+                return fail("导出文件已不存在", 404)
+            return 200, "download", (output, str(job.get("output_name") or output.name))
         rec_detail = re.fullmatch(r"/api/records/([^/]+)", path)
         if method == "GET" and rec_detail:
             detail = controller.record_detail(rec_detail.group(1))
