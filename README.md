@@ -28,7 +28,7 @@ v4.0.0 增加了录播、弹幕工坊、视频下载、订阅追更、OBS 叠加
 
 ## 下载与运行
 
-发布页下载 `BiliGo_v4.0.5_win64.zip`：**https://github.com/StayAlivez/BILIBILI_SEND_PY/releases**
+发布页下载 `BiliGo_v4.0.5_win64.zip`：**https://github.com/StayAlivez/BiliGo/releases**
 
 1. 解压到任意位置（支持中文和空格路径）；
 2. 双击 `BiliGo.exe`，自动启动本地服务（默认 `127.0.0.1:17310`，被占用时自动顺延）并打开应用窗口；
